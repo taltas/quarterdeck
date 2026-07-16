@@ -1,0 +1,128 @@
+import {
+  type AppEvent,
+  type AppSnapshot,
+  type ArtifactDocument,
+  type BridgeResult,
+  type CommandReceipt,
+  type EventSubscription,
+  type InterruptInput,
+  type PublicSettings,
+  type PublicSettingsPatch,
+  type QuarterdeckBridge,
+  type SendMessageInput,
+} from '../shared/contracts';
+import { reportDocuments, scenarioSnapshot, type ScenarioName } from './scenarios';
+
+export class RendererFakeBridge implements QuarterdeckBridge {
+  readonly openedUrls: string[] = [];
+  readonly sentMessages: SendMessageInput[] = [];
+  readonly interrupts: InterruptInput[] = [];
+  private snapshot: AppSnapshot;
+  private readonly listeners = new Map<string, (event: AppEvent) => void>();
+  private nextSubscription = 1;
+
+  constructor(scenario: ScenarioName = 'idle') {
+    this.snapshot = scenarioSnapshot(scenario);
+  }
+
+  async getSnapshot(): Promise<BridgeResult<AppSnapshot>> {
+    return { ok: true, value: structuredClone(this.snapshot) };
+  }
+
+  async subscribe(
+    _input: { afterSeq: number },
+    listener: (event: AppEvent) => void,
+  ): Promise<BridgeResult<EventSubscription>> {
+    const subscriptionId = `renderer-fake-${this.nextSubscription++}`;
+    this.listeners.set(subscriptionId, listener);
+    return { ok: true, value: { subscriptionId, replay: 'complete', liveFromSeq: this.snapshot.throughSeq + 1 } };
+  }
+
+  unsubscribe(input: { subscriptionId: string }): void {
+    this.listeners.delete(input.subscriptionId);
+  }
+
+  async sendCaptainMessage(input: SendMessageInput): Promise<CommandReceipt> {
+    if (this.sentMessages.some((message) => message.commandId === input.commandId)) {
+      return { status: 'accepted', commandId: input.commandId };
+    }
+    this.sentMessages.push(structuredClone(input));
+    this.snapshot.conversation.messages.push({
+      messageId: `captain-${input.commandId}`,
+      role: 'captain',
+      status: 'sent',
+      text: input.text,
+      createdAt: this.snapshot.generatedAt,
+    });
+    this.snapshot.conversation.sessionState = 'busy';
+    this.emit('conversation.reconciled', structuredClone(this.snapshot.conversation));
+    return { status: 'accepted', commandId: input.commandId };
+  }
+
+  async interruptPrimary(input: InterruptInput): Promise<CommandReceipt> {
+    this.interrupts.push(structuredClone(input));
+    this.snapshot.conversation.sessionState = 'idle';
+    this.emit('conversation.reconciled', structuredClone(this.snapshot.conversation));
+    return { status: 'accepted', commandId: input.commandId };
+  }
+
+  async retryConnection(): Promise<BridgeResult<void>> {
+    return { ok: true, value: undefined };
+  }
+
+  async readArtifact(input: { artifactId: string }): Promise<BridgeResult<ArtifactDocument>> {
+    const document = reportDocuments[input.artifactId];
+    return document
+      ? { ok: true, value: structuredClone(document) }
+      : {
+          ok: false,
+          error: { code: 'artifact-unavailable', message: 'This report is unavailable.', retryable: false },
+        };
+  }
+
+  async updateSettings(patch: PublicSettingsPatch): Promise<BridgeResult<PublicSettings>> {
+    this.snapshot.settings = {
+      theme: patch.theme ?? this.snapshot.settings.theme,
+      textSize: patch.textSize ?? this.snapshot.settings.textSize,
+      notifications: {
+        enabled: patch.notifications?.enabled ?? this.snapshot.settings.notifications.enabled,
+        decisions: patch.notifications?.decisions ?? this.snapshot.settings.notifications.decisions,
+        failures: patch.notifications?.failures ?? this.snapshot.settings.notifications.failures,
+        artifacts: patch.notifications?.artifacts ?? this.snapshot.settings.notifications.artifacts,
+        completions: patch.notifications?.completions ?? this.snapshot.settings.notifications.completions,
+        hideDetail: patch.notifications?.hideDetail ?? this.snapshot.settings.notifications.hideDetail,
+      },
+    };
+    this.emit('settings.changed', structuredClone(this.snapshot.settings));
+    return { ok: true, value: structuredClone(this.snapshot.settings) };
+  }
+
+  async openExternalHttps(input: { url: string; commandId: string }): Promise<CommandReceipt> {
+    if (!input.url.startsWith('https://')) {
+      return {
+        status: 'rejected',
+        commandId: input.commandId,
+        error: { code: 'invalid-input', message: 'Only HTTPS links are supported.', retryable: false },
+      };
+    }
+    this.openedUrls.push(input.url);
+    return { status: 'accepted', commandId: input.commandId };
+  }
+
+  private emit<T extends AppEvent['type']>(type: T, payload: Extract<AppEvent, { type: T }>['payload']): void {
+    this.snapshot.throughSeq += 1;
+    const event = {
+      schema: 'qd.app-event.v1' as const,
+      seq: this.snapshot.throughSeq,
+      eventId: `renderer-fake-event-${this.snapshot.throughSeq}`,
+      observedAt: this.snapshot.generatedAt,
+      type,
+      payload,
+    } as Extract<AppEvent, { type: T }>;
+    for (const listener of this.listeners.values()) listener(structuredClone(event));
+  }
+}
+
+export function createRendererFakeBridge(scenario: ScenarioName = 'idle'): RendererFakeBridge {
+  return new RendererFakeBridge(scenario);
+}
