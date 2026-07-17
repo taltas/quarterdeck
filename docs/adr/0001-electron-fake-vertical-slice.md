@@ -1,6 +1,6 @@
 # ADR 0001: Electron and Fake-Backed Vertical Slice
 
-- Status: Accepted
+- Status: Superseded in part by ADR 0002 for production integration
 - Date: 2026-07-16
 
 ## Context

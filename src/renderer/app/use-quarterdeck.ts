@@ -29,6 +29,9 @@ function applyEvent(snapshot: AppSnapshot, event: AppEvent): AppSnapshot {
       else next.fleet.tasks.push(event.payload);
       break;
     }
+    case 'attention.reconciled':
+      next.attention = event.payload;
+      break;
     case 'attention.changed': {
       if (event.payload) {
         const index = next.attention.findIndex((item) => item.attentionId === event.payload?.attentionId);

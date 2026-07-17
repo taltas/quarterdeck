@@ -5,7 +5,10 @@ import {
   type BridgeResult,
   type CommandReceipt,
   type EventSubscription,
+  type FocusTaskInput,
+  type FocusTaskResult,
   type InterruptInput,
+  type NotificationActivation,
   type PublicSettings,
   type PublicSettingsPatch,
   type QuarterdeckBridge,
@@ -19,6 +22,8 @@ export class RendererFakeBridge implements QuarterdeckBridge {
   readonly interrupts: InterruptInput[] = [];
   private snapshot: AppSnapshot;
   private readonly listeners = new Map<string, (event: AppEvent) => void>();
+  private readonly activationListeners = new Set<(target: NotificationActivation) => void>();
+  private readonly pendingActivations: NotificationActivation[] = [];
   private nextSubscription = 1;
 
   constructor(scenario: ScenarioName = 'idle') {
@@ -95,6 +100,24 @@ export class RendererFakeBridge implements QuarterdeckBridge {
     };
     this.emit('settings.changed', structuredClone(this.snapshot.settings));
     return { ok: true, value: structuredClone(this.snapshot.settings) };
+  }
+
+  async focusTask(input: FocusTaskInput): Promise<BridgeResult<FocusTaskResult>> {
+    return {
+      ok: true,
+      value: { status: 'unavailable', taskUid: input.taskUid, reason: 'cmux is unavailable in renderer fixtures.' },
+    };
+  }
+
+  onNotificationActivation(_listener: (target: NotificationActivation) => void): () => void {
+    this.activationListeners.add(_listener);
+    for (const target of this.pendingActivations.splice(0)) _listener(target);
+    return () => this.activationListeners.delete(_listener);
+  }
+
+  activateNotification(target: NotificationActivation): void {
+    if (this.activationListeners.size === 0) this.pendingActivations.push(structuredClone(target));
+    else for (const listener of this.activationListeners) listener(structuredClone(target));
   }
 
   async openExternalHttps(input: { url: string; commandId: string }): Promise<CommandReceipt> {

@@ -1,8 +1,9 @@
-import { app, BrowserWindow, ipcMain, nativeTheme, shell, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, ipcMain, nativeTheme, Notification, shell, type IpcMainInvokeEvent } from 'electron';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   interruptInputSchema,
+  focusTaskInputSchema,
   openExternalInputSchema,
   publicSettingsPatchSchema,
   readArtifactInputSchema,
@@ -18,6 +19,10 @@ import { scenarioSnapshot, type ScenarioName } from '../fixtures/scenarios';
 import { ScenarioClock } from './fake/clock';
 import { FakeQuarterdeckService } from './fake/fake-quarterdeck-service';
 import { AtomicJsonStore } from './persistence/atomic-store';
+import type { QuarterdeckService } from './service';
+import { ProductionQuarterdeckService } from './integration/production-quarterdeck-service';
+import type { ProductionSettingsOverrides } from './integration/settings';
+import type { NativeNotificationPayload, NativeNotificationSink } from './integration/notifications';
 
 declare const MAIN_WINDOW_WEBPACK_ENTRY: string;
 declare const MAIN_WINDOW_PRELOAD_WEBPACK_ENTRY: string;
@@ -35,12 +40,37 @@ const validScenarios = new Set<ScenarioName>([
 ]);
 
 let mainWindow: BrowserWindow | undefined;
-let service: FakeQuarterdeckService | undefined;
+let service: QuarterdeckService | undefined;
 const rendererSubscriptions = new Map<string, number>();
 
 function argumentValue(name: string): string | undefined {
   const prefix = `--${name}=`;
   return process.argv.find((argument) => argument.startsWith(prefix))?.slice(prefix.length);
+}
+
+function hasArgument(name: string): boolean {
+  return process.argv.includes(`--${name}`);
+}
+
+function productionSettingsOverrides(): ProductionSettingsOverrides {
+  const overrides: ProductionSettingsOverrides = {};
+  const set = <K extends keyof ProductionSettingsOverrides>(key: K, name: string): void => {
+    const value = argumentValue(name);
+    if (value) overrides[key] = value as ProductionSettingsOverrides[K];
+  };
+  set('firstmateCodeRoot', 'firstmate-code-root');
+  set('firstmateHome', 'firstmate-home');
+  set('projectsDirectory', 'projects-directory');
+  set('preferredHarness', 'preferred-harness');
+  set('executablePath', 'harness-executable');
+  set('defaultModel', 'default-model');
+  set('defaultProfile', 'default-profile');
+  set('runtimeBackend', 'runtime-backend');
+  set('cmuxIntegration', 'cmux-integration');
+  set('cmuxExecutablePath', 'cmux-executable');
+  set('completedTaskVisibility', 'completed-task-visibility');
+  set('logLevel', 'log-level');
+  return overrides;
 }
 
 function selectedScenario(): ScenarioName {
@@ -82,11 +112,16 @@ function registerIpcHandlers(): void {
     let subscriptionId: string | undefined;
     const result = service.subscribe(input.afterSeq, (appEvent) => {
       if (!subscriptionId) pending.push(appEvent);
-      else event.sender.send(IPC.event, { subscriptionId, event: appEvent });
+      else if (!event.sender.isDestroyed()) event.sender.send(IPC.event, { subscriptionId, event: appEvent });
     });
     if (result.ok && result.value.replay === 'complete') {
       subscriptionId = result.value.subscriptionId;
       rendererSubscriptions.set(subscriptionId, event.sender.id);
+      event.sender.once('destroyed', () => {
+        if (!subscriptionId) return;
+        service?.unsubscribe(subscriptionId);
+        rendererSubscriptions.delete(subscriptionId);
+      });
       for (const appEvent of pending) event.sender.send(IPC.event, { subscriptionId, event: appEvent });
     }
     return result;
@@ -144,6 +179,12 @@ function registerIpcHandlers(): void {
     return service?.updateSettings(patch) ?? safeFailure();
   });
 
+  ipcMain.handle(IPC.focusTask, async (event, rawInput: unknown) => {
+    requireTrusted(event);
+    const input = focusTaskInputSchema.parse(rawInput);
+    return service?.focusTask(input) ?? safeFailure();
+  });
+
   ipcMain.handle(IPC.openExternalHttps, async (event, rawInput: unknown) => {
     requireTrusted(event);
     const input = openExternalInputSchema.parse(rawInput);
@@ -185,6 +226,7 @@ async function captureRequestedScreenshot(window: BrowserWindow): Promise<void> 
 }
 
 async function createWindow(): Promise<void> {
+  if (mainWindow) return;
   const scenario = selectedScenario();
   const screenshot = Boolean(argumentValue('capture-screenshot'));
   const dimensions = scenario === 'needs-attention' ? { width: 1280, height: 900 } : { width: 1440, height: 1000 };
@@ -207,6 +249,14 @@ async function createWindow(): Promise<void> {
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
   mainWindow.on('closed', () => {
+    const senderId = mainWindow?.webContents.id;
+    if (senderId !== undefined) {
+      for (const [subscriptionId, ownerId] of rendererSubscriptions) {
+        if (ownerId !== senderId) continue;
+        service?.unsubscribe(subscriptionId);
+        rendererSubscriptions.delete(subscriptionId);
+      }
+    }
     mainWindow = undefined;
   });
   mainWindow.once('ready-to-show', () => {
@@ -219,6 +269,25 @@ async function createWindow(): Promise<void> {
   }
 }
 
+async function activateFromNotification(payload: NativeNotificationPayload): Promise<void> {
+  if (!mainWindow) await createWindow();
+  if (mainWindow) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    mainWindow.webContents.send(IPC.notificationActivated, payload.target);
+  }
+}
+
+const nativeNotificationSink: NativeNotificationSink = {
+  show(payload) {
+    if (!Notification.isSupported()) return;
+    const notification = new Notification({ title: payload.title, body: payload.body, silent: false });
+    notification.on('click', () => void activateFromNotification(payload));
+    notification.show();
+  },
+};
+
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) app.quit();
 else {
@@ -226,19 +295,26 @@ else {
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
-    }
+    } else void createWindow();
   });
 
   app.whenReady().then(async () => {
     const screenshotTheme = argumentValue('screenshot-theme');
     if (screenshotTheme === 'light' || screenshotTheme === 'dark') nativeTheme.themeSource = screenshotTheme;
+    const demo = hasArgument('demo');
     const configuredData = argumentValue('quarterdeck-data-dir') ?? process.env.QUARTERDECK_DATA_DIR;
     const dataRoot = configuredData
       ? path.resolve(configuredData)
-      : path.join(app.getPath('userData'), 'fake-v1', selectedScenario());
-    service = new FakeQuarterdeckService(new AtomicJsonStore(dataRoot), new ScenarioClock(), selectedScenario());
+      : demo
+        ? path.join(app.getPath('userData'), 'fake-v1', selectedScenario())
+        : path.join(app.getPath('userData'), 'production-v1');
+    service = demo
+      ? new FakeQuarterdeckService(new AtomicJsonStore(dataRoot), new ScenarioClock(), selectedScenario())
+      : new ProductionQuarterdeckService(new AtomicJsonStore(dataRoot), nativeNotificationSink, {
+          settingsOverrides: productionSettingsOverrides(),
+        });
     await service.initialize();
-    if (screenshotTheme === 'light' || screenshotTheme === 'dark') {
+    if (demo && (screenshotTheme === 'light' || screenshotTheme === 'dark')) {
       await service.updateSettings({ theme: screenshotTheme });
     }
     registerIpcHandlers();
@@ -246,10 +322,20 @@ else {
   });
 }
 
+app.on('activate', () => {
+  if (!mainWindow) void createWindow();
+});
+
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin' || argumentValue('capture-screenshot')) app.quit();
 });
 
-app.on('before-quit', () => {
-  service?.dispose();
+let shutdownStarted = false;
+app.on('before-quit', (event) => {
+  if (!service || shutdownStarted) return;
+  event.preventDefault();
+  shutdownStarted = true;
+  const activeService = service;
+  service = undefined;
+  void Promise.resolve(activeService.dispose()).finally(() => app.exit(0));
 });

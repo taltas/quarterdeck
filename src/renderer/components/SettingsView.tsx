@@ -33,12 +33,46 @@ export function SettingsView({
         </fieldset>
       </section>
       <section>
+        <h2>Text</h2>
+        <fieldset>
+          <legend>Text size</legend>
+          <div className="segmented-control">
+            {(['default', 'larger'] as const).map((textSize) => (
+              <button
+                type="button"
+                aria-pressed={settings.textSize === textSize}
+                key={textSize}
+                onClick={() => void bridge.updateSettings({ textSize })}
+              >
+                {textSize === 'default' ? 'Default' : 'Larger'}
+              </button>
+            ))}
+          </div>
+        </fieldset>
+      </section>
+      <section>
         <h2>Privacy</h2>
-        <p>Conversation, work state, settings, and event cursors remain in owner-only local files. Quarterdeck adds no telemetry.</p>
+        <p>Operational data stays local in Firstmate, OpenCode, and owner-only Quarterdeck files. Quarterdeck adds no telemetry.</p>
+        <label>
+          <input
+            type="checkbox"
+            checked={settings.notifications.enabled}
+            onChange={(event) => void bridge.updateSettings({ notifications: { enabled: event.target.checked } })}
+          />
+          Allow native notifications
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={settings.notifications.hideDetail}
+            onChange={(event) => void bridge.updateSettings({ notifications: { hideDetail: event.target.checked } })}
+          />
+          Hide private detail in notifications
+        </label>
       </section>
       <details className="advanced-details">
         <summary>Advanced diagnostics</summary>
-        <p>Adapter: deterministic fake</p>
+        <p>Adapter details are available in the local diagnostic snapshot.</p>
         <p>Contract: qd.app-snapshot.v1</p>
       </details>
     </section>

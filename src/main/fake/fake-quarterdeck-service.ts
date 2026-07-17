@@ -14,6 +14,8 @@ import {
   type BridgeResult,
   type CommandReceipt,
   type EventSubscription,
+  type FocusTaskInput,
+  type FocusTaskResult,
   type InterruptInput,
   type PublicSettings,
   type PublicSettingsPatch,
@@ -253,6 +255,13 @@ export class FakeQuarterdeckService {
     this.emit('settings.changed', structuredClone(this.settings));
     await this.queuePersist();
     return { ok: true, value: structuredClone(this.settings) };
+  }
+
+  async focusTask(input: FocusTaskInput): Promise<BridgeResult<FocusTaskResult>> {
+    return {
+      ok: true,
+      value: { status: 'unavailable', taskUid: input.taskUid, reason: 'cmux is not used in deterministic demo mode.' },
+    };
   }
 
   async flushPersistence(): Promise<void> {

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { ArtifactDocument, AttentionItem, QuarterdeckBridge, SendMessageInput, TaskView } from '../../shared/contracts';
+import type { ArtifactDocument, ArtifactRef, AttentionItem, QuarterdeckBridge, SendMessageInput, TaskView } from '../../shared/contracts';
 import { Conversation } from '../components/Conversation';
 import { MarkdownContent } from '../components/MarkdownContent';
 import { SettingsView } from '../components/SettingsView';
@@ -53,6 +53,17 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
     return () => window.removeEventListener('keydown', keyDown);
   }, []);
 
+  useEffect(
+    () =>
+      bridge.onNotificationActivation((target) => {
+        if (target.kind === 'task') {
+          setSelectedTaskUid(target.taskUid);
+          setPrimaryView('work');
+        } else setPrimaryView('conversation');
+      }),
+    [bridge],
+  );
+
   if (!snapshot) {
     return (
       <main className="setup-state">
@@ -78,6 +89,20 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
       setReport(result.value);
       setPrimaryView('report');
     } else setReportError(result.error.message);
+  };
+  const openArtifact = async (artifact: ArtifactRef): Promise<void> => {
+    if (artifact.url) {
+      const receipt = await bridge.openExternalHttps({ url: artifact.url, commandId: crypto.randomUUID() });
+      if (receipt.status !== 'accepted') setReportError(receipt.error.message);
+      return;
+    }
+    await openReport(artifact.artifactId);
+  };
+  const focusTask = async (task: TaskView): Promise<void> => {
+    setReportError(undefined);
+    const result = await bridge.focusTask({ taskUid: task.taskUid, commandId: crypto.randomUUID() });
+    if (!result.ok) setReportError(result.error.message);
+    else if (result.value.status !== 'focused') setReportError(result.value.reason);
   };
   const reply = (item: AttentionItem): void => {
     const task = snapshot.fleet.tasks.find((candidate) => candidate.taskUid === item.taskUid);
@@ -143,7 +168,8 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
               selectedTask={selectedTask}
               onSelectTask={openTask}
               onBack={() => setSelectedTaskUid(undefined)}
-              onOpenReport={(artifactId) => void openReport(artifactId)}
+              onOpenArtifact={(artifact) => void openArtifact(artifact)}
+              onFocusTask={(task) => void focusTask(task)}
               onReply={reply}
             />
           </div>
@@ -170,7 +196,8 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
           selectedTask={selectedTask}
           onSelectTask={(task) => setSelectedTaskUid(task.taskUid)}
           onBack={() => setSelectedTaskUid(undefined)}
-          onOpenReport={(artifactId) => void openReport(artifactId)}
+          onOpenArtifact={(artifact) => void openArtifact(artifact)}
+          onFocusTask={(task) => void focusTask(task)}
           onReply={reply}
         />
       </div>
