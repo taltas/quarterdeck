@@ -46,6 +46,53 @@ describe('Quarterdeck renderer', () => {
     ).toBeInTheDocument();
   });
 
+  it('keeps interleaved live updates associated with the correct worker key', async () => {
+    const bridge = createRendererFakeBridge('two-workers');
+    render(<App bridge={bridge} />);
+    await screen.findByRole('button', { name: /Review login failure reporting, Working/i });
+    const [auth, release] = bridge.inspectSnapshot().fleet.tasks;
+    release!.worker = {
+      state: 'working',
+      source: 'run-step',
+      detail: 'Release task resumed independently',
+      observedAt: '2026-07-16T12:10:00.000Z',
+    };
+    release!.revision = 'release-notes-live-r2';
+    bridge.publishTask(release!);
+    auth!.worker = {
+      state: 'failed',
+      source: 'run-step',
+      detail: 'Authentication task failed independently',
+      observedAt: '2026-07-16T12:11:00.000Z',
+    };
+    auth!.revision = 'auth-review-live-r2';
+    bridge.publishTask(auth!);
+
+    expect(await screen.findByRole('button', { name: /Review login failure reporting, Failed/i })).toHaveTextContent(
+      'Authentication task failed independently',
+    );
+    expect(screen.getByRole('button', { name: /Trace release note generation, Working/i })).toHaveTextContent(
+      'Release task resumed independently',
+    );
+  });
+
+  it('applies task status events without a manual refresh', async () => {
+    const bridge = createRendererFakeBridge('one-worker');
+    render(<App bridge={bridge} />);
+    expect(await screen.findByRole('button', { name: /Review login failure reporting, Working/i })).toBeInTheDocument();
+    const task = bridge.inspectSnapshot().fleet.tasks[0]!;
+    task.worker = {
+      state: 'done',
+      source: 'run-step',
+      detail: 'Authoritative completion observed',
+      observedAt: '2026-07-16T12:10:00.000Z',
+    };
+    task.queue = { state: 'done' };
+    task.revision = 'auth-review-live-complete';
+    bridge.publishTask(task);
+    expect(await screen.findByRole('button', { name: /Review login failure reporting, Completed/i })).toBeInTheDocument();
+  });
+
   it('makes waiting-for-input visible and focuses a contextual reply', async () => {
     const user = userEvent.setup();
     render(<App bridge={createRendererFakeBridge('needs-attention')} />);
@@ -53,6 +100,15 @@ describe('Quarterdeck renderer', () => {
     await user.click(screen.getByRole('button', { name: 'Reply below' }));
     expect(screen.getByText('Replying to a requested decision')).toBeInTheDocument();
     expect(screen.getByRole('textbox', { name: 'Message Firstmate' })).toHaveFocus();
+  });
+
+  it('keeps requested input prominent after sending while authoritative confirmation is pending', async () => {
+    const user = userEvent.setup();
+    render(<App bridge={createRendererFakeBridge('needs-attention')} />);
+    await user.click(await screen.findByRole('button', { name: 'Reply below' }));
+    await user.type(screen.getByRole('textbox', { name: 'Message Firstmate' }), 'Prioritize end users.{enter}');
+    expect(await screen.findByText('Response sent - awaiting confirmation')).toBeInTheDocument();
+    expect(screen.getByText('Your input is needed')).toBeInTheDocument();
   });
 
   it('opens a report and delegates safe HTTPS links to the bridge', async () => {
@@ -77,6 +133,32 @@ describe('Quarterdeck renderer', () => {
     await user.click(interrupt);
     expect(bridge.interrupts).toHaveLength(1);
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Interrupt' })).not.toBeInTheDocument());
+  });
+
+  it.each([
+    [
+      'rejected' as const,
+      'This adapter cannot interrupt the current turn.',
+      { code: 'unsupported' as const, retryable: false },
+    ],
+    [
+      'outcome-unknown' as const,
+      'The interrupt may or may not have reached Firstmate.',
+      { code: 'delivery-unknown' as const, retryable: true },
+    ],
+  ])('reports an honestly %s interrupt while work remains active', async (status, message, errorShape) => {
+    const user = userEvent.setup();
+    const bridge = createRendererFakeBridge('idle');
+    render(<App bridge={bridge} />);
+    await user.type(await screen.findByRole('textbox', { name: 'Message Firstmate' }), 'Start a review{enter}');
+    bridge.setInterruptReceipt({
+      status,
+      commandId: `interrupt-${status}`,
+      error: { ...errorShape, message },
+    });
+    await user.click(await screen.findByRole('button', { name: 'Interrupt' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(message);
+    expect(screen.getByRole('button', { name: 'Interrupt' })).toBeInTheDocument();
   });
 
   it('preserves state and disables sending while disconnected', async () => {

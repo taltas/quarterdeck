@@ -136,6 +136,33 @@ describe('fake-backed vertical slice', () => {
     secondService.dispose();
   });
 
+  it('reopens completed conversation and task state without duplicate messages, workers, or artifacts', async () => {
+    const { root, service: firstService } = await harness('report-completion');
+    const beforeResult = firstService.getSnapshot();
+    expect(beforeResult.ok).toBe(true);
+    if (!beforeResult.ok) return;
+    await firstService.flushPersistence();
+    firstService.dispose();
+
+    const reopened = new FakeQuarterdeckService(new AtomicJsonStore(root), new ManualClock(), 'idle');
+    await reopened.initialize();
+    const afterResult = reopened.getSnapshot();
+    expect(afterResult.ok).toBe(true);
+    if (!afterResult.ok) return;
+
+    expect(afterResult.value.conversation.messages.map((message) => message.messageId)).toEqual(
+      beforeResult.value.conversation.messages.map((message) => message.messageId),
+    );
+    expect(afterResult.value.fleet.tasks.map((task) => task.taskUid)).toEqual(
+      beforeResult.value.fleet.tasks.map((task) => task.taskUid),
+    );
+    expect(afterResult.value.fleet.tasks.flatMap((task) => task.artifacts).map((artifact) => artifact.artifactId)).toEqual([
+      'report-auth-review',
+    ]);
+    expect(afterResult.value.throughSeq).toBe(beforeResult.value.throughSeq);
+    reopened.dispose();
+  });
+
   it('writes all persisted planes atomically with owner-only permissions', async () => {
     const { root, service } = await harness();
     await service.flushPersistence();
