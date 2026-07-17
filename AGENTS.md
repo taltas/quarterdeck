@@ -6,6 +6,7 @@ This file is the project's committed home for project-intrinsic agent knowledge:
 - Use the commands and data-directory controls in `README.md`; normal tests and fake mode must never read a live Firstmate home.
 - Preserve the process and authority boundaries recorded in `docs/adr/0001-electron-fake-vertical-slice.md` when adding real adapters.
 - `npm run screenshots` packages the app and captures only its BrowserWindow into ignored `artifacts/` output.
+- Production adapter tests are hermetic; the remaining real OpenCode/Firstmate hosting qualification is the guarded release smoke documented in `docs/adr/0002-production-local-integration.md`.
 
 ## Maintaining this file
 

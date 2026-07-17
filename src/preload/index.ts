@@ -3,8 +3,11 @@ import {
   appEventSchema,
   commandReceiptSchema,
   getSnapshotResultSchema,
+  focusTaskBridgeResultSchema,
+  focusTaskInputSchema,
   interruptInputSchema,
   openExternalInputSchema,
+  notificationActivationSchema,
   publicSettingsPatchSchema,
   readArtifactInputSchema,
   readArtifactResultSchema,
@@ -17,6 +20,7 @@ import {
   type AppEvent,
   type BridgeResult,
   type CommandReceipt,
+  type NotificationActivation,
   type QuarterdeckBridge,
   type SafeError,
 } from '../shared/contracts';
@@ -24,6 +28,8 @@ import { IPC } from '../shared/ipc';
 
 const listeners = new Map<string, (event: AppEvent) => void>();
 const pendingEvents = new Map<string, AppEvent[]>();
+const activationListeners = new Set<(target: NotificationActivation) => void>();
+const pendingActivations: NotificationActivation[] = [];
 
 function bridgeFailure(message = 'Quarterdeck could not complete that operation.'): BridgeResult<never> {
   const error: SafeError = { code: 'internal', message, retryable: true };
@@ -50,6 +56,15 @@ ipcRenderer.on(IPC.event, (_event, rawEnvelope: unknown) => {
   const listener = listeners.get(envelope.subscriptionId);
   if (listener) listener(appEvent.data);
   else pendingEvents.set(envelope.subscriptionId, [...(pendingEvents.get(envelope.subscriptionId) ?? []), appEvent.data]);
+});
+
+ipcRenderer.on(IPC.notificationActivated, (_event, rawTarget: unknown) => {
+  const target = notificationActivationSchema.safeParse(rawTarget);
+  if (!target.success) return;
+  if (activationListeners.size === 0) {
+    pendingActivations.push(target.data);
+    if (pendingActivations.length > 10) pendingActivations.shift();
+  } else for (const listener of activationListeners) listener(target.data);
 });
 
 const bridge: QuarterdeckBridge = {
@@ -123,6 +138,19 @@ const bridge: QuarterdeckBridge = {
     } catch {
       return bridgeFailure('Quarterdeck rejected an invalid setting.');
     }
+  },
+  async focusTask(rawInput) {
+    try {
+      const input = focusTaskInputSchema.parse(rawInput);
+      return focusTaskBridgeResultSchema.parse(await ipcRenderer.invoke(IPC.focusTask, input));
+    } catch {
+      return bridgeFailure('Quarterdeck could not focus that task.');
+    }
+  },
+  onNotificationActivation(listener) {
+    activationListeners.add(listener);
+    for (const target of pendingActivations.splice(0)) listener(target);
+    return () => activationListeners.delete(listener);
   },
   async openExternalHttps(rawInput) {
     try {

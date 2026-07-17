@@ -8,5 +8,7 @@ export const IPC = {
   retryConnection: 'quarterdeck:retry-connection',
   readArtifact: 'quarterdeck:read-artifact',
   updateSettings: 'quarterdeck:update-settings',
+  focusTask: 'quarterdeck:focus-task',
+  notificationActivated: 'quarterdeck:notification-activated',
   openExternalHttps: 'quarterdeck:open-external-https',
 } as const;

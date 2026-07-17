@@ -1,4 +1,4 @@
-import type { AttentionItem, TaskView } from '../../shared/contracts';
+import type { ArtifactRef, AttentionItem, TaskView } from '../../shared/contracts';
 import { statusLanguage } from '../../shared/status-language';
 import { TaskCard } from './TaskCard';
 
@@ -36,7 +36,8 @@ export function WorkRail({
   selectedTask,
   onSelectTask,
   onBack,
-  onOpenReport,
+  onOpenArtifact,
+  onFocusTask,
   onReply,
 }: {
   tasks: TaskView[];
@@ -44,7 +45,8 @@ export function WorkRail({
   selectedTask: TaskView | undefined;
   onSelectTask: (task: TaskView) => void;
   onBack: () => void;
-  onOpenReport: (artifactId: string) => void;
+  onOpenArtifact: (artifact: ArtifactRef) => void;
+  onFocusTask: (task: TaskView) => void;
   onReply: (attention: AttentionItem) => void;
 }) {
   if (selectedTask) {
@@ -61,6 +63,11 @@ export function WorkRail({
           <strong>{status.label}</strong>
           <p>{status.detail}</p>
         </div>
+        {selectedTask.endpoint?.backend === 'cmux' ? (
+          <button type="button" className="secondary-button" onClick={() => onFocusTask(selectedTask)}>
+            Open task in cmux
+          </button>
+        ) : null}
         {selectedAttention ? (
           <div className="attention-panel">
             <span className="eyebrow">Needs you</span>
@@ -83,7 +90,7 @@ export function WorkRail({
                 type="button"
                 className="artifact-action"
                 key={artifact.artifactId}
-                onClick={() => onOpenReport(artifact.artifactId)}
+                onClick={() => onOpenArtifact(artifact)}
               >
                 <span>{artifact.label}</span>
                 <span>{artifact.state}</span>

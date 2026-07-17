@@ -85,4 +85,17 @@ describe('Quarterdeck renderer', () => {
     expect(screen.getByRole('textbox', { name: 'Message Firstmate' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Reconnect' })).toBeInTheDocument();
   });
+
+  it('routes queued and live native-notification activations to the requested view', async () => {
+    const user = userEvent.setup();
+    const bridge = createRendererFakeBridge('one-worker');
+    bridge.activateNotification({ kind: 'task', taskUid: 'demo-home:auth-review' });
+    render(<App bridge={bridge} />);
+    expect((await screen.findAllByRole('heading', { name: 'Review login failure reporting' })).length).toBeGreaterThan(0);
+
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(await screen.findByRole('heading', { name: 'Settings' })).toBeInTheDocument();
+    bridge.activateNotification({ kind: 'conversation' });
+    expect(await screen.findByRole('heading', { name: 'Command surface' })).toBeInTheDocument();
+  });
 });
