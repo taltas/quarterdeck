@@ -2,21 +2,28 @@
   "name": "quarterdeck",
   "productName": "Quarterdeck",
   "version": "0.1.0",
-  "description": "A local-first command console for Firstmate",
+  "description": "A captain's console for Firstmate.",
   "main": ".webpack/main",
   "private": true,
   "license": "UNLICENSED",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "packageManager": "npm@11.2.0",
   "scripts": {
+    "postinstall": "node node_modules/electron/install.js",
     "start": "electron-forge start",
     "dev": "electron-forge start -- --demo",
-    "package": "electron-forge package",
-    "make": "electron-forge make",
+    "package": "node scripts/run-forge.mjs package",
+    "make": "node scripts/run-forge.mjs make",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:unit": "vitest run tests/unit tests/component",
     "test:integration": "vitest run tests/integration",
     "test:ci": "npm run typecheck && npm test",
-    "screenshots": "npm run package && node scripts/capture-screenshots.mjs"
+    "verify:package": "node scripts/verify-package.mjs",
+    "screenshots": "npm run package && node scripts/capture-screenshots.mjs",
+    "smoke:opencode": "node scripts/smoke-opencode.mjs"
   },
   "dependencies": {
     "react": "19.2.7",
@@ -41,6 +48,8 @@
     "css-loader": "7.1.2",
     "electron": "43.1.1",
     "jsdom": "29.1.1",
+    "pngjs": "7.0.0",
+    "plist": "3.1.0",
     "style-loader": "4.0.0",
     "ts-loader": "9.5.4",
     "typescript": "5.9.3",

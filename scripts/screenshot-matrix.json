@@ -1,0 +1,9 @@
+[
+  { "id": "idle-conversation", "scenario": "idle", "theme": "light", "width": 1440, "height": 1000 },
+  { "id": "two-workers-dark", "scenario": "two-workers", "theme": "dark", "width": 1440, "height": 1000 },
+  { "id": "captain-input", "scenario": "needs-attention", "theme": "light", "width": 1280, "height": 900 },
+  { "id": "task-failure", "scenario": "task-failure", "theme": "light", "width": 1280, "height": 900 },
+  { "id": "report-available", "scenario": "report-completion", "theme": "light", "width": 1440, "height": 1000 },
+  { "id": "dark-theme", "scenario": "idle", "theme": "dark", "width": 1280, "height": 900 },
+  { "id": "narrow-responsive", "scenario": "two-workers", "theme": "light", "width": 760, "height": 800 }
+]

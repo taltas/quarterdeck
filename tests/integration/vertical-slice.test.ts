@@ -23,6 +23,24 @@ afterEach(async () => {
 });
 
 describe('fake-backed vertical slice', () => {
+  it('preserves a disconnected demo entrypoint until an explicit reconnect', async () => {
+    const { service } = await harness('disconnected');
+    const before = service.getSnapshot();
+    expect(before.ok && before.value.connection.state).toBe('disconnected');
+    await expect(service.sendCaptainMessage({ commandId: 'while-disconnected', text: 'Do not accept this.' })).resolves.toMatchObject({
+      status: 'rejected',
+      error: { code: 'disconnected' },
+    });
+    await expect(service.interruptPrimary({ commandId: 'interrupt-while-disconnected' })).resolves.toMatchObject({
+      status: 'rejected',
+      error: { code: 'disconnected' },
+    });
+
+    await expect(service.retryConnection()).resolves.toEqual({ ok: true, value: undefined });
+    const after = service.getSnapshot();
+    expect(after.ok && after.value.connection.state).toBe('ready');
+  });
+
   it('runs captain request through streaming, delegation, report, and summary in deterministic order', async () => {
     const { service, clock } = await harness();
     const events: AppEvent[] = [];
@@ -134,6 +152,33 @@ describe('fake-backed vertical slice', () => {
     expect(result.value.conversation.messages.filter((message) => message.messageId.endsWith('-summary'))).toHaveLength(1);
     expect(result.value.fleet.tasks[0]?.artifacts).toHaveLength(1);
     secondService.dispose();
+  });
+
+  it('reopens completed conversation and task state without duplicate messages, workers, or artifacts', async () => {
+    const { root, service: firstService } = await harness('report-completion');
+    const beforeResult = firstService.getSnapshot();
+    expect(beforeResult.ok).toBe(true);
+    if (!beforeResult.ok) return;
+    await firstService.flushPersistence();
+    firstService.dispose();
+
+    const reopened = new FakeQuarterdeckService(new AtomicJsonStore(root), new ManualClock(), 'idle');
+    await reopened.initialize();
+    const afterResult = reopened.getSnapshot();
+    expect(afterResult.ok).toBe(true);
+    if (!afterResult.ok) return;
+
+    expect(afterResult.value.conversation.messages.map((message) => message.messageId)).toEqual(
+      beforeResult.value.conversation.messages.map((message) => message.messageId),
+    );
+    expect(afterResult.value.fleet.tasks.map((task) => task.taskUid)).toEqual(
+      beforeResult.value.fleet.tasks.map((task) => task.taskUid),
+    );
+    expect(afterResult.value.fleet.tasks.flatMap((task) => task.artifacts).map((artifact) => artifact.artifactId)).toEqual([
+      'report-auth-review',
+    ]);
+    expect(afterResult.value.throughSeq).toBe(beforeResult.value.throughSeq);
+    reopened.dispose();
   });
 
   it('writes all persisted planes atomically with owner-only permissions', async () => {

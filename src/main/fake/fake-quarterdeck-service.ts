@@ -14,6 +14,8 @@ import {
   type BridgeResult,
   type CommandReceipt,
   type EventSubscription,
+  type FocusTaskInput,
+  type FocusTaskResult,
   type InterruptInput,
   type PublicSettings,
   type PublicSettingsPatch,
@@ -70,6 +72,8 @@ export class FakeQuarterdeckService {
   private fleetState!: FleetState;
   private settings!: PublicSettings;
   private cursor!: CursorState;
+  private connection!: AppSnapshot['connection'];
+  private diagnosticsHealth!: AppSnapshot['diagnostics']['health'];
   private readonly subscribers = new Map<string, Subscriber>();
   private readonly eventBuffer: AppEvent[] = [];
   private readonly cancelTimers = new Set<() => void>();
@@ -85,6 +89,9 @@ export class FakeQuarterdeckService {
 
   async initialize(): Promise<void> {
     await this.store.initialize();
+    const initialSnapshot = scenarioSnapshot(this.initialScenario);
+    this.connection = initialSnapshot.connection;
+    this.diagnosticsHealth = initialSnapshot.diagnostics.health;
     const [conversationState, fleetState, settings, cursor] = await Promise.all([
       this.store.read('conversation.v1.json', conversationStateSchema),
       this.store.read('fleet.v1.json', fleetStateSchema),
@@ -98,7 +105,7 @@ export class FakeQuarterdeckService {
       this.settings = settings;
       this.cursor = cursor;
     } else {
-      const snapshot = scenarioSnapshot(this.initialScenario);
+      const snapshot = initialSnapshot;
       this.conversationState = { conversation: snapshot.conversation, handledCommandIds: [] };
       this.fleetState = {
         fleet: snapshot.fleet,
@@ -120,14 +127,14 @@ export class FakeQuarterdeckService {
       revision: `fake-r${this.cursor.revision}`,
       throughSeq: this.cursor.seq,
       generatedAt,
-      connection: { state: 'ready', homeLabel: 'Demo workspace', ownership: 'owned' },
+      connection: this.connection,
       conversation: this.conversationState.conversation,
       fleet: this.fleetState.fleet,
       attention: this.fleetState.attention,
       settings: this.settings,
       diagnostics: {
         mode: 'fake',
-        health: 'healthy',
+        health: this.diagnosticsHealth,
         adapter: 'deterministic-fake',
         lastEventSeq: this.cursor.seq,
         stateFileCount: 4,
@@ -159,6 +166,13 @@ export class FakeQuarterdeckService {
   }
 
   async sendCaptainMessage(input: SendMessageInput): Promise<CommandReceipt> {
+    if (this.connection.state !== 'ready') {
+      return {
+        status: 'rejected',
+        commandId: input.commandId,
+        error: { code: 'disconnected', message: 'Firstmate is disconnected.', retryable: true },
+      };
+    }
     if (this.conversationState.handledCommandIds.includes(input.commandId)) {
       return { status: 'accepted', commandId: input.commandId };
     }
@@ -197,6 +211,13 @@ export class FakeQuarterdeckService {
   }
 
   async interruptPrimary(input: InterruptInput): Promise<CommandReceipt> {
+    if (this.connection.state !== 'ready') {
+      return {
+        status: 'rejected',
+        commandId: input.commandId,
+        error: { code: 'disconnected', message: 'Firstmate is disconnected.', retryable: true },
+      };
+    }
     if (this.conversationState.handledCommandIds.includes(input.commandId)) {
       return { status: 'accepted', commandId: input.commandId };
     }
@@ -229,6 +250,10 @@ export class FakeQuarterdeckService {
   }
 
   async retryConnection(): Promise<BridgeResult<void>> {
+    if (this.connection.state === 'disconnected') {
+      this.connection = { state: 'ready', homeLabel: 'Demo workspace', ownership: 'owned' };
+      this.emit('connection.changed', structuredClone(this.connection));
+    }
     return { ok: true, value: undefined };
   }
 
@@ -253,6 +278,13 @@ export class FakeQuarterdeckService {
     this.emit('settings.changed', structuredClone(this.settings));
     await this.queuePersist();
     return { ok: true, value: structuredClone(this.settings) };
+  }
+
+  async focusTask(input: FocusTaskInput): Promise<BridgeResult<FocusTaskResult>> {
+    return {
+      ok: true,
+      value: { status: 'unavailable', taskUid: input.taskUid, reason: 'cmux is not used in deterministic demo mode.' },
+    };
   }
 
   async flushPersistence(): Promise<void> {

@@ -9,9 +9,13 @@ export const safeErrorSchema = z
   .object({
     code: z.enum([
       'invalid-input',
+      'invalid-home',
       'disconnected',
       'delivery-unknown',
+      'external-primary',
+      'primary-recovering',
       'artifact-unavailable',
+      'cmux-unavailable',
       'unsupported',
       'internal',
     ]),
@@ -52,6 +56,13 @@ export const connectionViewSchema = z.discriminatedUnion('state', [
   z.object({ state: z.literal('unconfigured') }).strict(),
   z.object({ state: z.literal('connecting'), homeLabel: nonEmptyString }).strict(),
   z.object({ state: z.literal('ready'), homeLabel: nonEmptyString, ownership: z.literal('owned') }).strict(),
+  z
+    .object({
+      state: z.literal('observed-only'),
+      homeLabel: nonEmptyString,
+      reason: z.enum(['external-primary', 'ownership-ambiguous']),
+    })
+    .strict(),
   z.object({ state: z.literal('disconnected'), homeLabel: nonEmptyString, error: safeErrorSchema }).strict(),
   z.object({ state: z.literal('error'), homeLabel: nonEmptyString.optional(), error: safeErrorSchema }).strict(),
 ]);
@@ -127,12 +138,23 @@ export const taskDiagnosticsSchema = z
   .strict();
 export type TaskDiagnostics = z.infer<typeof taskDiagnosticsSchema>;
 
+export const taskEndpointSchema = z
+  .object({
+    backend: nonEmptyString,
+    targetRecorded: z.boolean(),
+    exists: z.boolean().nullable(),
+    agentAlive: z.enum(['alive', 'dead', 'unknown', 'not_checked']),
+    observedAt: isoDateString,
+  })
+  .strict();
+export type TaskEndpoint = z.infer<typeof taskEndpointSchema>;
+
 export const taskViewSchema = z
   .object({
     taskUid: nonEmptyString,
     title: nonEmptyString,
     project: nonEmptyString,
-    kind: z.enum(['ship', 'scout', 'captain', 'unknown']),
+    kind: z.enum(['ship', 'scout', 'secondmate', 'captain', 'unknown']),
     queue: z
       .object({
         state: z.enum(['in-flight', 'queued', 'done', 'absent']),
@@ -147,6 +169,7 @@ export const taskViewSchema = z
         observedAt: isoDateString,
       })
       .strict(),
+    endpoint: taskEndpointSchema.optional(),
     openConcerns: z.array(
       z
         .object({
@@ -216,9 +239,9 @@ export type PublicSettingsPatch = z.infer<typeof publicSettingsPatchSchema>;
 
 export const diagnosticsViewSchema = z
   .object({
-    mode: z.literal('fake'),
+    mode: z.enum(['fake', 'production']),
     health: z.enum(['healthy', 'stale', 'error']),
-    adapter: z.literal('deterministic-fake'),
+    adapter: z.enum(['deterministic-fake', 'firstmate-opencode']),
     lastEventSeq: z.number().int().nonnegative(),
     stateFileCount: z.number().int().nonnegative(),
     capabilities: z.array(z.string()),
@@ -266,6 +289,7 @@ export const appEventSchema = z.discriminatedUnion('type', [
   eventBase.extend({ type: z.literal('message.changed'), payload: conversationMessageSchema }).strict(),
   eventBase.extend({ type: z.literal('fleet.reconciled'), payload: fleetViewSchema }).strict(),
   eventBase.extend({ type: z.literal('task.changed'), payload: taskViewSchema }).strict(),
+  eventBase.extend({ type: z.literal('attention.reconciled'), payload: z.array(attentionItemSchema) }).strict(),
   eventBase.extend({ type: z.literal('attention.changed'), payload: attentionItemSchema.nullable() }).strict(),
   eventBase.extend({ type: z.literal('settings.changed'), payload: publicSettingsSchema }).strict(),
   eventBase.extend({ type: z.literal('command.result'), payload: commandReceiptSchema }).strict(),
@@ -314,6 +338,29 @@ export const openExternalInputSchema = z
   .object({ url: z.string().url(), commandId: nonEmptyString })
   .strict();
 
+export const focusTaskInputSchema = z
+  .object({ taskUid: nonEmptyString, commandId: nonEmptyString })
+  .strict();
+export type FocusTaskInput = z.infer<typeof focusTaskInputSchema>;
+export const focusTaskResultSchema = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('focused'), taskUid: nonEmptyString }).strict(),
+  z
+    .object({
+      status: z.enum(['unavailable', 'ambiguous']),
+      taskUid: nonEmptyString,
+      reason: nonEmptyString,
+    })
+    .strict(),
+]);
+export type FocusTaskResult = z.infer<typeof focusTaskResultSchema>;
+export const focusTaskBridgeResultSchema = bridgeResultSchema(focusTaskResultSchema);
+
+export const notificationActivationSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('conversation') }).strict(),
+  z.object({ kind: z.literal('task'), taskUid: nonEmptyString }).strict(),
+]);
+export type NotificationActivation = z.infer<typeof notificationActivationSchema>;
+
 export interface QuarterdeckBridge {
   getSnapshot(): Promise<BridgeResult<AppSnapshot>>;
   subscribe(input: { afterSeq: number }, listener: (event: AppEvent) => void): Promise<BridgeResult<EventSubscription>>;
@@ -323,6 +370,8 @@ export interface QuarterdeckBridge {
   retryConnection(): Promise<BridgeResult<void>>;
   readArtifact(input: { artifactId: string }): Promise<BridgeResult<ArtifactDocument>>;
   updateSettings(patch: PublicSettingsPatch): Promise<BridgeResult<PublicSettings>>;
+  focusTask(input: FocusTaskInput): Promise<BridgeResult<FocusTaskResult>>;
+  onNotificationActivation(listener: (target: NotificationActivation) => void): () => void;
   openExternalHttps(input: { url: string; commandId: string }): Promise<CommandReceipt>;
 }
 
