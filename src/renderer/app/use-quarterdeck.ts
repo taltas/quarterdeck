@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { AppEvent, AppSnapshot, QuarterdeckBridge, SafeError } from '../../shared/contracts';
 
 function applyEvent(snapshot: AppSnapshot, event: AppEvent): AppSnapshot {
+  if (event.seq <= snapshot.throughSeq) return snapshot;
   const next = structuredClone(snapshot);
-  next.throughSeq = Math.max(next.throughSeq, event.seq);
-  next.diagnostics.lastEventSeq = next.throughSeq;
+  next.throughSeq = event.seq;
+  next.diagnostics.lastEventSeq = event.seq;
   next.generatedAt = event.observedAt;
 
   switch (event.type) {
@@ -33,11 +34,11 @@ function applyEvent(snapshot: AppSnapshot, event: AppEvent): AppSnapshot {
       next.attention = event.payload;
       break;
     case 'attention.changed': {
-      if (event.payload) {
-        const index = next.attention.findIndex((item) => item.attentionId === event.payload?.attentionId);
-        if (index >= 0) next.attention[index] = event.payload;
-        else next.attention.push(event.payload);
-      }
+      if (!event.payload) break;
+      const attention = event.payload;
+      const index = next.attention.findIndex((item) => item.attentionId === attention.attentionId);
+      if (index >= 0) next.attention[index] = attention;
+      else next.attention.push(attention);
       break;
     }
     case 'settings.changed':
@@ -56,41 +57,90 @@ export function useQuarterdeck(bridge: QuarterdeckBridge): {
 } {
   const [snapshot, setSnapshot] = useState<AppSnapshot>();
   const [error, setError] = useState<SafeError>();
+  const [attempt, setAttempt] = useState(0);
+  const pendingResyncs = useRef<Array<() => void>>([]);
 
   const resync = async (): Promise<void> => {
-    const result = await bridge.getSnapshot();
-    if (result.ok) {
-      setSnapshot(result.value);
-      setError(undefined);
-    } else setError(result.error);
+    await new Promise<void>((resolve) => {
+      pendingResyncs.current.push(resolve);
+      setAttempt((current) => current + 1);
+    });
   };
 
   useEffect(() => {
     let active = true;
     let subscriptionId: string | undefined;
+    let restartRequested = false;
+
+    const finishAttempt = (): void => {
+      if (!active) return;
+      const resolvers = pendingResyncs.current.splice(0);
+      for (const resolve of resolvers) resolve();
+    };
+
+    const requestAtomicRestart = (): void => {
+      if (!active || restartRequested) return;
+      restartRequested = true;
+      setAttempt((current) => current + 1);
+    };
 
     const connect = async (): Promise<void> => {
-      const baseline = await bridge.getSnapshot();
-      if (!active) return;
-      if (!baseline.ok) {
-        setError(baseline.error);
-        return;
-      }
-      setSnapshot(baseline.value);
-      const subscription = await bridge.subscribe({ afterSeq: baseline.value.throughSeq }, (event) => {
-        if (active) setSnapshot((current) => (current ? applyEvent(current, event) : current));
-      });
-      if (!active) {
-        if (subscription.ok && subscription.value.replay === 'complete') {
-          bridge.unsubscribe({ subscriptionId: subscription.value.subscriptionId });
+      while (active) {
+        let baseline;
+        try {
+          baseline = await bridge.getSnapshot();
+        } catch {
+          if (active) setError({ code: 'internal', message: 'Quarterdeck could not connect to the application bridge.', retryable: true });
+          finishAttempt();
+          return;
         }
+        if (!active) return;
+        if (!baseline.ok) {
+          setError(baseline.error);
+          finishAttempt();
+          return;
+        }
+        setSnapshot(baseline.value);
+        setError(undefined);
+
+        let subscription;
+        try {
+          subscription = await bridge.subscribe({ afterSeq: baseline.value.throughSeq }, (event) => {
+            if (!active) return;
+            if (event.type === 'attention.changed' && !event.payload) {
+              requestAtomicRestart();
+              return;
+            }
+            setSnapshot((current) => {
+              if (!current) return current;
+              if (event.seq > current.throughSeq + 1) {
+                requestAtomicRestart();
+                return current;
+              }
+              return applyEvent(current, event);
+            });
+          });
+        } catch {
+          if (active) setError({ code: 'internal', message: 'Quarterdeck could not subscribe to live updates.', retryable: true });
+          finishAttempt();
+          return;
+        }
+        if (!active) {
+          if (subscription.ok && subscription.value.replay === 'complete') {
+            bridge.unsubscribe({ subscriptionId: subscription.value.subscriptionId });
+          }
+          return;
+        }
+        if (!subscription.ok) {
+          setError(subscription.error);
+          finishAttempt();
+          return;
+        }
+        if (subscription.value.replay === 'resync-required') continue;
+        subscriptionId = subscription.value.subscriptionId;
+        finishAttempt();
         return;
       }
-      if (!subscription.ok) {
-        setError(subscription.error);
-      } else if (subscription.value.replay === 'resync-required') {
-        await connect();
-      } else subscriptionId = subscription.value.subscriptionId;
     };
 
     void connect();
@@ -98,7 +148,7 @@ export function useQuarterdeck(bridge: QuarterdeckBridge): {
       active = false;
       if (subscriptionId) bridge.unsubscribe({ subscriptionId });
     };
-  }, [bridge]);
+  }, [attempt, bridge]);
 
   return { snapshot, error, resync };
 }
