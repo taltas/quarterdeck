@@ -17,7 +17,9 @@ export type ScenarioName =
   | 'report-completion'
   | 'interruption'
   | 'restart-reconnect'
-  | 'disconnected';
+  | 'disconnected'
+  | 'invalid-install'
+  | 'long-content';
 
 export const BASE_TIME = '2026-07-16T12:00:00.000Z';
 
@@ -139,10 +141,39 @@ export function scenarioSnapshot(name: ScenarioName): AppSnapshot {
     snapshot.revision = 'snapshot-disconnected-r1';
     return snapshot;
   }
+  if (name === 'invalid-install') {
+    snapshot.connection = {
+      state: 'error',
+      error: {
+        code: 'internal',
+        message: 'No valid Firstmate installation was found in the configured location.',
+        retryable: false,
+        correlationId: 'fixture-install-not-found',
+      },
+    };
+    snapshot.diagnostics.health = 'error';
+    snapshot.revision = 'snapshot-invalid-install-r1';
+    return snapshot;
+  }
 
   const authTask = makeTask('auth-review');
   snapshot.fleet.tasks = [authTask];
   snapshot.revision = `snapshot-${name}-r1`;
+
+  if (name === 'long-content') {
+    const longSegment = 'quarterdeck-long-unbroken-content-'.repeat(24);
+    authTask.title = `Review ${longSegment}`;
+    authTask.project = `Atlas ${longSegment}`;
+    authTask.worker.detail = `Comparing ${longSegment}`;
+    snapshot.conversation.messages.push({
+      messageId: 'message-long-content',
+      role: 'firstmate',
+      status: 'complete',
+      text: `A deliberately long fixture verifies containment: ${longSegment}`,
+      createdAt: new Date(Date.parse(BASE_TIME) + 60_000).toISOString(),
+    });
+    return snapshot;
+  }
 
   if (name === 'one-worker') return snapshot;
 

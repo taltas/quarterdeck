@@ -26,4 +26,23 @@ describe('deterministic scenarios', () => {
     expect(snapshot.fleet.tasks[0]?.artifacts[0]?.artifactId).toBe('report-auth-review');
     expect(snapshot.fleet.tasks[0]?.queue.state).toBe('done');
   });
+
+  it('distinguishes authoritative failure from unknown endpoint state in status language', () => {
+    const failed = scenarioSnapshot('task-failure').fleet.tasks[0]!;
+    expect(statusLanguage(failed)).toMatchObject({ label: 'Failed', tone: 'failure' });
+
+    const unknown = structuredClone(failed);
+    unknown.worker = {
+      state: 'unknown',
+      source: 'absent',
+      detail: 'The endpoint could not be observed.',
+      observedAt: failed.worker.observedAt,
+    };
+    unknown.openConcerns = [];
+    expect(statusLanguage(unknown)).toEqual({
+      label: 'Status unavailable',
+      detail: 'The endpoint could not be observed.',
+      tone: 'neutral',
+    });
+  });
 });
