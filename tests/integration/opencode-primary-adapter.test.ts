@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ZodType } from 'zod';
 import { AtomicJsonStore } from '../../src/main/persistence/atomic-store';
 import {
   OpenCodePrimarySessionAdapter,
@@ -19,13 +20,31 @@ import type { ConversationView } from '../../src/shared/contracts';
 
 const roots: string[] = [];
 
+async function settleWithin<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`fixture operation exceeded ${timeoutMs}ms`)), timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 class FixedCredentialStore implements CredentialStore {
+  readonly removed: string[] = [];
+
   async create() {
     return { ref: 'fixture-credential', secret: 'fixture-server-password' };
   }
 
   async read(ref: string) {
     return ref === 'fixture-credential' ? 'fixture-server-password' : undefined;
+  }
+
+  async remove(ref: string) {
+    this.removed.push(ref);
   }
 }
 
@@ -34,8 +53,16 @@ class FakeProcessInspector implements ProcessInspector {
   executable = '/fixture/bin/opencode';
   live = true;
   externalPid: number | undefined;
+  nextInspectionGate: Promise<void> | undefined;
+  inspectionGatesEntered = 0;
 
   async inspect(pid: number): Promise<ProcessObservation> {
+    const gate = this.nextInspectionGate;
+    this.nextInspectionGate = undefined;
+    if (gate) {
+      this.inspectionGatesEntered += 1;
+      await gate;
+    }
     if (pid === this.externalPid) {
       return { state: 'live', pid, startToken: 'external-start-token', executable: '/other/opencode' };
     }
@@ -45,10 +72,33 @@ class FakeProcessInspector implements ProcessInspector {
   }
 }
 
+class FailingInitialManifestStore extends AtomicJsonStore {
+  private failInitialManifestWrite = true;
+
+  override async write<T>(name: string, value: T, schema: ZodType<T>): Promise<void> {
+    if (name === 'primary-session.v1.json' && this.failInitialManifestWrite) {
+      this.failInitialManifestWrite = false;
+      throw new Error('fixture manifest persistence failure');
+    }
+    await super.write(name, value, schema);
+  }
+}
+
+class UnavailableManifestStore extends AtomicJsonStore {
+  override async write<T>(name: string, value: T, schema: ZodType<T>): Promise<void> {
+    if (name === 'primary-session.v1.json') throw new Error('fixture manifest storage unavailable');
+    await super.write(name, value, schema);
+  }
+}
+
 class FakeLauncher implements OpenCodeServerLauncher {
   probes = 0;
   launches = 0;
+  closes = 0;
   password: string | undefined;
+  closeResult: boolean | Promise<boolean> = true;
+  readonly closeResults: Array<boolean | Promise<boolean>> = [];
+  afterLaunch: (() => void | Promise<void>) | undefined;
 
   constructor(private readonly endpoint: string) {}
 
@@ -58,15 +108,29 @@ class FakeLauncher implements OpenCodeServerLauncher {
     return '1.18.3';
   }
 
-  async launch(input: { executable: string; cwd: string; home: string; password: string }): Promise<OwnedServerProcess> {
+  async launch(input: {
+    executable: string;
+    cwd: string;
+    home: string;
+    projectsDirectory: string;
+    password: string;
+  }): Promise<OwnedServerProcess> {
     this.launches += 1;
     this.password = input.password;
+    await this.afterLaunch?.();
+    let terminated = false;
     return {
       pid: 4242,
       startToken: 'fixture-start-token',
       executable: input.executable,
       url: this.endpoint,
-      close: () => undefined,
+      close: async () => {
+        if (terminated) return true;
+        this.closes += 1;
+        const result = await Promise.resolve(this.closeResults.shift() ?? this.closeResult);
+        if (result) terminated = true;
+        return result;
+      },
     };
   }
 }
@@ -81,12 +145,21 @@ class FakeOpenCodeServer {
   destroyCreateAfterCommit = false;
   failNextMessageList = false;
   oversizedMessageList = false;
+  reportedDirectory: string | undefined;
+  eventOpenRequests = 0;
+  nextEventOpenGate: Promise<void> | undefined;
+  failNextEventOpen = false;
+  stallEventHeaders = false;
   status: 'idle' | 'busy' | 'retry' = 'idle';
   private server: Server | undefined;
   private readonly eventClients = new Set<ServerResponse>();
   private created = 1_784_203_200_000;
 
   constructor(private readonly directory: string) {}
+
+  get eventClientCount(): number {
+    return this.eventClients.size;
+  }
 
   async start(): Promise<string> {
     this.server = createServer((request, response) => void this.handle(request, response));
@@ -141,11 +214,18 @@ class FakeOpenCodeServer {
     for (const client of this.eventClients) client.write(frame);
   }
 
+  disconnectEvents(): void {
+    for (const client of this.eventClients) client.end();
+    this.eventClients.clear();
+  }
+
   async close(): Promise<void> {
     for (const client of this.eventClients) client.end();
     this.eventClients.clear();
-    if (!this.server) return;
-    await new Promise<void>((resolve) => this.server!.close(() => resolve()));
+    const server = this.server;
+    this.server = undefined;
+    if (!server) return;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -163,6 +243,16 @@ class FakeOpenCodeServer {
       return;
     }
     if (request.method === 'GET' && url.pathname === '/api/event') {
+      this.eventOpenRequests += 1;
+      if (this.stallEventHeaders) return;
+      const gate = this.nextEventOpenGate;
+      this.nextEventOpenGate = undefined;
+      if (gate) await gate;
+      if (this.failNextEventOpen) {
+        this.failNextEventOpen = false;
+        this.send(response, 503, { message: 'fixture event stream temporarily unavailable' });
+        return;
+      }
       response.writeHead(200, { 'Content-Type': 'text/event-stream', Connection: 'keep-alive', 'Cache-Control': 'no-cache' });
       response.flushHeaders();
       this.eventClients.add(response);
@@ -241,7 +331,7 @@ class FakeOpenCodeServer {
       tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
       time: { created: this.created, updated: this.created },
       title: 'Quarterdeck primary',
-      location: { directory: this.directory },
+      location: { directory: this.reportedDirectory ?? this.directory },
     };
   }
 
@@ -316,6 +406,7 @@ describe('OpenCodePrimarySessionAdapter', () => {
         executable,
         cwd: fixture.installation.codeRoot,
         home: fixture.installation.home,
+        projectsDirectory: fixture.installation.projectsDirectory,
         password: 'must-not-be-logged',
       }),
     ).rejects.toThrow('safe limit');
@@ -397,7 +488,7 @@ describe('OpenCodePrimarySessionAdapter', () => {
       server.oversizedMessageList = true;
       await expect(adapter.reconnect()).resolves.toMatchObject({ state: 'recovering' });
 
-      adapter.dispose();
+      await adapter.dispose();
       const crashWindowInput = { commandId: 'captain-command-crash-window', text: 'Already committed before crash.' };
       const crashMessageId = `msg_${createHash('sha256')
         .update(`${server.sessionId}\0${crashWindowInput.commandId}`)
@@ -438,10 +529,10 @@ describe('OpenCodePrimarySessionAdapter', () => {
         });
         expect(server.prompts).toHaveLength(3);
       } finally {
-        restarted.dispose();
+        await restarted.dispose();
       }
     } finally {
-      adapter.dispose();
+      await adapter.dispose();
       await server.close();
     }
   });
@@ -466,6 +557,440 @@ describe('OpenCodePrimarySessionAdapter', () => {
       await expect(adapter.reconnect()).resolves.toMatchObject({ state: 'connected' });
       expect(launcher.launches).toBe(1);
       expect(server.createCount).toBe(1);
+    } finally {
+      adapter.dispose();
+      await server.close();
+    }
+  });
+
+  it('terminates the launched server and revokes its credential when initial manifest persistence fails', async () => {
+    const fixture = await world();
+    const store = new FailingInitialManifestStore(path.join(fixture.root, 'failing-app-data'));
+    await store.initialize();
+    const server = new FakeOpenCodeServer(fixture.installation.codeRoot);
+    const endpoint = await server.start();
+    const launcher = new FakeLauncher(endpoint);
+    const credentials = new FixedCredentialStore();
+    const adapter = new OpenCodePrimarySessionAdapter(
+      fixture.installation,
+      fixture.settings,
+      store,
+      credentials,
+      { inspector: new FakeProcessInspector(), launcher, requestTimeoutMs: 200 },
+    );
+    try {
+      await expect(adapter.start()).rejects.toThrow('fixture manifest persistence failure');
+      expect(launcher.closes).toBe(1);
+      expect(await store.exists('primary-session.v1.json')).toBe(false);
+      expect(credentials.removed).toEqual(['fixture-credential']);
+      expect(adapter.diagnostics().state).toBe('disconnected');
+    } finally {
+      adapter.dispose();
+      await server.close();
+    }
+  });
+
+  it('retries manifest persistence when initial storage fails and termination is unconfirmed', async () => {
+    const fixture = await world();
+    const store = new FailingInitialManifestStore(path.join(fixture.root, 'retrying-app-data'));
+    await store.initialize();
+    const server = new FakeOpenCodeServer(fixture.installation.codeRoot);
+    const endpoint = await server.start();
+    const launcher = new FakeLauncher(endpoint);
+    launcher.closeResult = false;
+    const credentials = new FixedCredentialStore();
+    const adapter = new OpenCodePrimarySessionAdapter(
+      fixture.installation,
+      fixture.settings,
+      store,
+      credentials,
+      { inspector: new FakeProcessInspector(), launcher, requestTimeoutMs: 200 },
+    );
+    try {
+      await expect(adapter.start()).resolves.toMatchObject({
+        state: 'recovering',
+        message: expect.stringContaining('retained authority'),
+      });
+      expect(launcher.closes).toBe(1);
+      expect(await store.exists('primary-session.v1.json')).toBe(true);
+      expect(credentials.removed).toEqual([]);
+
+      await adapter.dispose();
+      expect(launcher.closes).toBe(1);
+      expect(await store.exists('primary-session.v1.json')).toBe(true);
+    } finally {
+      await adapter.dispose();
+      await server.close();
+    }
+  });
+
+  it('awaits cleanup of an unrecorded server before releasing home ownership', async () => {
+    const fixture = await world();
+    const store = new UnavailableManifestStore(path.join(fixture.root, 'unavailable-app-data'));
+    await store.initialize();
+    const server = new FakeOpenCodeServer(fixture.installation.codeRoot);
+    const endpoint = await server.start();
+    const launcher = new FakeLauncher(endpoint);
+    let confirmDisposeClose: (terminated: boolean) => void = () => undefined;
+    launcher.closeResults.push(
+      false,
+      new Promise<boolean>((resolve) => {
+        confirmDisposeClose = resolve;
+      }),
+    );
+    const credentials = new FixedCredentialStore();
+    const adapter = new OpenCodePrimarySessionAdapter(
+      fixture.installation,
+      fixture.settings,
+      store,
+      credentials,
+      { inspector: new FakeProcessInspector(), launcher, requestTimeoutMs: 200 },
+    );
+    const contender = new OpenCodePrimarySessionAdapter(
+      fixture.installation,
+      fixture.settings,
+      store,
+      new FixedCredentialStore(),
+      { inspector: new FakeProcessInspector(), launcher: new FakeLauncher(endpoint), requestTimeoutMs: 200 },
+    );
+    try {
+      await expect(adapter.start()).resolves.toMatchObject({ state: 'recovering' });
+      expect(launcher.closes).toBe(1);
+      expect(await store.exists('primary-session.v1.json')).toBe(false);
+
+      let disposed = false;
+      const disposing = adapter.dispose().then(() => {
+        disposed = true;
+      });
+      await vi.waitFor(() => expect(launcher.closes).toBe(2));
+      expect(disposed).toBe(false);
+      await expect(contender.reconnect()).resolves.toEqual({ state: 'observed-only', reason: 'ownership-ambiguous' });
+
+      confirmDisposeClose(true);
+      await disposing;
+      expect(disposed).toBe(true);
+      expect(credentials.removed).toEqual(['fixture-credential']);
+    } finally {
+      confirmDisposeClose(true);
+      await adapter.dispose();
+      await contender.dispose();
+      await server.close();
+    }
+  });
+
+  it('persists authority before checking for a post-launch external-primary race', async () => {
+    const fixture = await world();
+    await fixture.store.initialize();
+    const server = new FakeOpenCodeServer(fixture.installation.codeRoot);
+    const endpoint = await server.start();
+    const inspector = new FakeProcessInspector();
+    const launcher = new FakeLauncher(endpoint);
+    launcher.closeResult = false;
+    launcher.afterLaunch = async () => {
+      inspector.externalPid = 7777;
+      await writeFile(path.join(fixture.installation.home, 'state', '.lock'), '7777\n');
+    };
+    const credentials = new FixedCredentialStore();
+    const adapter = new OpenCodePrimarySessionAdapter(
+      fixture.installation,
+      fixture.settings,
+      fixture.store,
+      credentials,
+      { inspector, launcher, requestTimeoutMs: 200 },
+    );
+    try {
+      await expect(adapter.start()).resolves.toMatchObject({
+        state: 'recovering',
+        message: expect.stringContaining('retained its authority'),
+      });
+      expect(launcher.launches).toBe(1);
+      expect(launcher.closes).toBe(1);
+      const recorded = JSON.parse(
+        await readFile(path.join(fixture.store.getRoot(), 'primary-session.v1.json'), 'utf8'),
+      ) as { pid: number; credentialRef: string };
+      expect(recorded).toMatchObject({ pid: 4242, credentialRef: 'fixture-credential' });
+      expect(credentials.removed).toEqual([]);
+
+      await adapter.dispose();
+      expect(launcher.closes).toBe(1);
+    } finally {
+      await adapter.dispose();
+      await server.close();
+    }
+  });
+
+  it('bounds event response-header waits during initialization and reconnect', async () => {
+    const fixture = await world();
+    await fixture.store.initialize();
+    const server = new FakeOpenCodeServer(fixture.installation.codeRoot);
+    server.stallEventHeaders = true;
+    const endpoint = await server.start();
+    const launcher = new FakeLauncher(endpoint);
+    const adapter = new OpenCodePrimarySessionAdapter(
+      fixture.installation,
+      fixture.settings,
+      fixture.store,
+      new FixedCredentialStore(),
+      { inspector: new FakeProcessInspector(), launcher, requestTimeoutMs: 50 },
+    );
+    try {
+      await expect(settleWithin(adapter.start(), 1_000)).resolves.toMatchObject({ state: 'recovering' });
+      expect(server.eventOpenRequests).toBe(1);
+      await expect(settleWithin(adapter.reconnect(), 1_000)).resolves.toMatchObject({ state: 'recovering' });
+      expect(server.eventOpenRequests).toBe(2);
+      expect(await fixture.store.exists('primary-session.v1.json')).toBe(true);
+
+      await adapter.dispose();
+      expect(launcher.closes).toBe(0);
+      expect(await fixture.store.exists('primary-session.v1.json')).toBe(true);
+    } finally {
+      await adapter.dispose();
+      await server.close();
+    }
+  });
+
+  it('keeps an established event stream alive beyond the response-header timeout', async () => {
+    const fixture = await world();
+    await fixture.store.initialize();
+    const server = new FakeOpenCodeServer(fixture.installation.codeRoot);
+    const endpoint = await server.start();
+    const launcher = new FakeLauncher(endpoint);
+    const adapter = new OpenCodePrimarySessionAdapter(
+      fixture.installation,
+      fixture.settings,
+      fixture.store,
+      new FixedCredentialStore(),
+      { inspector: new FakeProcessInspector(), launcher, requestTimeoutMs: 50 },
+    );
+    const conversations: ConversationView[] = [];
+    try {
+      await expect(adapter.start()).resolves.toMatchObject({ state: 'connected' });
+      adapter.subscribe((conversation) => conversations.push(conversation));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(server.eventClientCount).toBe(1);
+
+      server.emitStatus('busy');
+      await vi.waitFor(() => expect(conversations.at(-1)?.sessionState).toBe('busy'));
+    } finally {
+      await adapter.dispose();
+      await server.close();
+    }
+  });
+
+  it('revokes a newly created credential when server launch is rejected', async () => {
+    const fixture = await world();
+    await fixture.store.initialize();
+    const launcher = new FakeLauncher('http://127.0.0.1:1');
+    vi.spyOn(launcher, 'launch').mockRejectedValueOnce(new Error('fixture launch rejection'));
+    const credentials = new FixedCredentialStore();
+    const adapter = new OpenCodePrimarySessionAdapter(
+      fixture.installation,
+      fixture.settings,
+      fixture.store,
+      credentials,
+      { inspector: new FakeProcessInspector(), launcher, requestTimeoutMs: 200 },
+    );
+    try {
+      await expect(adapter.start()).rejects.toThrow('fixture launch rejection');
+      expect(credentials.removed).toEqual(['fixture-credential']);
+      expect(await fixture.store.exists('primary-session.v1.json')).toBe(false);
+    } finally {
+      adapter.dispose();
+    }
+  });
+
+  it('blocks commands after event loss and stops retrying when the owned server has crashed', async () => {
+    const fixture = await world();
+    await fixture.store.initialize();
+    const server = new FakeOpenCodeServer(fixture.installation.codeRoot);
+    const endpoint = await server.start();
+    const inspector = new FakeProcessInspector();
+    const adapter = new OpenCodePrimarySessionAdapter(
+      fixture.installation,
+      fixture.settings,
+      fixture.store,
+      new FixedCredentialStore(),
+      { inspector, launcher: new FakeLauncher(endpoint), requestTimeoutMs: 200 },
+    );
+    const connectionResults: Array<{ state: string; message?: string }> = [];
+    adapter.subscribeConnection((result) => connectionResults.push(result));
+    try {
+      await expect(adapter.start()).resolves.toMatchObject({ state: 'connected' });
+      inspector.live = false;
+      await server.close();
+
+      await vi.waitFor(() => expect(connectionResults.some((result) => result.state === 'recovering')).toBe(true));
+      await expect(
+        adapter.sendCaptainMessage({ commandId: 'after-event-loss', text: 'This must not be dispatched.' }),
+      ).resolves.toMatchObject({ status: 'rejected', error: { code: 'disconnected' } });
+      expect(server.prompts).toHaveLength(0);
+      await vi.waitFor(
+        () => expect(adapter.diagnostics().entries).toContain('structured-event-connection-unavailable'),
+        { timeout: 3_000 },
+      );
+      expect(connectionResults.at(-1)).toMatchObject({
+        state: 'recovering',
+        message: 'The owned OpenCode primary became unavailable. Reconnect it explicitly to continue.',
+      });
+      expect(adapter.diagnostics().state).toBe('recorded');
+    } finally {
+      adapter.dispose();
+      await server.close();
+    }
+  });
+
+  it('serializes explicit reconnect behind an automatic recovery loser', async () => {
+    const fixture = await world();
+    await fixture.store.initialize();
+    const server = new FakeOpenCodeServer(fixture.installation.codeRoot);
+    const endpoint = await server.start();
+    const inspector = new FakeProcessInspector();
+    const adapter = new OpenCodePrimarySessionAdapter(
+      fixture.installation,
+      fixture.settings,
+      fixture.store,
+      new FixedCredentialStore(),
+      { inspector, launcher: new FakeLauncher(endpoint), requestTimeoutMs: 200 },
+    );
+    try {
+      await expect(adapter.start()).resolves.toMatchObject({ state: 'connected' });
+      let releaseInspection: () => void = () => undefined;
+      inspector.nextInspectionGate = new Promise<void>((resolve) => {
+        releaseInspection = resolve;
+      });
+      server.disconnectEvents();
+      await vi.waitFor(() => expect(inspector.inspectionGatesEntered).toBe(1), { timeout: 2_000 });
+
+      server.failNextEventOpen = true;
+      const reconnecting = adapter.reconnect();
+      releaseInspection();
+      await expect(reconnecting).resolves.toMatchObject({ state: 'connected' });
+      await vi.waitFor(() => expect(server.eventClientCount).toBe(1));
+
+      const conversations: ConversationView[] = [];
+      adapter.subscribe((conversation) => conversations.push(conversation));
+      server.emitStatus('busy');
+      await vi.waitFor(() => expect(conversations.at(-1)?.sessionState).toBe('busy'));
+      expect(adapter.diagnostics().state).toBe('connected');
+    } finally {
+      adapter.dispose();
+      await server.close();
+    }
+  });
+
+  it('cleans up a replacement when a reused session belongs to another directory', async () => {
+    const fixture = await world();
+    await fixture.store.initialize();
+    const sessionId = 'ses_reused_in_wrong_directory';
+    const manifestPath = path.join(fixture.store.getRoot(), 'primary-session.v1.json');
+    await writeFile(
+      manifestPath,
+      `${JSON.stringify({
+        schema: 'qd.primary-session.v1',
+        homeHash: createHash('sha256').update(fixture.installation.home).digest('hex'),
+        generation: 'recorded-generation',
+        sessionId,
+        pid: 4242,
+        startToken: 'fixture-start-token',
+        executable: '/fixture/bin/opencode',
+        endpoint: 'http://127.0.0.1:1',
+        credentialRef: 'fixture-credential',
+        codeRoot: fixture.installation.codeRoot,
+        home: fixture.installation.home,
+        createdAt: new Date().toISOString(),
+      })}\n`,
+      { mode: 0o600 },
+    );
+    const server = new FakeOpenCodeServer(path.join(fixture.root, 'different-project'));
+    server.sessionId = sessionId;
+    const endpoint = await server.start();
+    const inspector = new FakeProcessInspector();
+    inspector.live = false;
+    const launcher = new FakeLauncher(endpoint);
+    const credentials = new FixedCredentialStore();
+    const adapter = new OpenCodePrimarySessionAdapter(
+      fixture.installation,
+      fixture.settings,
+      fixture.store,
+      credentials,
+      { inspector, launcher, requestTimeoutMs: 200 },
+    );
+    try {
+      await expect(adapter.start()).resolves.toEqual({ state: 'observed-only', reason: 'ownership-ambiguous' });
+      expect(launcher.launches).toBe(1);
+      expect(launcher.closes).toBe(1);
+      expect(await fixture.store.exists('primary-session.v1.json')).toBe(false);
+      expect(credentials.removed).toEqual(['fixture-credential']);
+      expect(adapter.diagnostics().state).toBe('disconnected');
+    } finally {
+      adapter.dispose();
+      await server.close();
+    }
+  });
+
+  it('keeps authority until a freshly created mismatched session replacement has terminated', async () => {
+    const fixture = await world();
+    await fixture.store.initialize();
+    const server = new FakeOpenCodeServer(fixture.installation.codeRoot);
+    server.reportedDirectory = path.join(fixture.root, 'different-project');
+    const endpoint = await server.start();
+    const inspector = new FakeProcessInspector();
+    const launcher = new FakeLauncher(endpoint);
+    let confirmClose: (terminated: boolean) => void = () => undefined;
+    launcher.closeResult = new Promise<boolean>((resolve) => {
+      confirmClose = resolve;
+    });
+    const credentials = new FixedCredentialStore();
+    const adapter = new OpenCodePrimarySessionAdapter(
+      fixture.installation,
+      fixture.settings,
+      fixture.store,
+      credentials,
+      { inspector, launcher, requestTimeoutMs: 200 },
+    );
+    try {
+      const starting = adapter.start();
+      await vi.waitFor(() => expect(launcher.closes).toBe(1));
+      expect(server.createCount).toBe(1);
+      expect(await fixture.store.exists('primary-session.v1.json')).toBe(true);
+      expect(credentials.removed).toEqual([]);
+
+      confirmClose(true);
+      await expect(starting).resolves.toEqual({ state: 'observed-only', reason: 'ownership-ambiguous' });
+      expect(await fixture.store.exists('primary-session.v1.json')).toBe(false);
+      expect(credentials.removed).toEqual(['fixture-credential']);
+      expect(adapter.diagnostics().state).toBe('disconnected');
+    } finally {
+      adapter.dispose();
+      await server.close();
+    }
+  });
+
+  it('retains manifest and credentials when mismatched replacement termination cannot be confirmed', async () => {
+    const fixture = await world();
+    await fixture.store.initialize();
+    const server = new FakeOpenCodeServer(fixture.installation.codeRoot);
+    server.reportedDirectory = path.join(fixture.root, 'different-project');
+    const endpoint = await server.start();
+    const launcher = new FakeLauncher(endpoint);
+    launcher.closeResult = false;
+    const credentials = new FixedCredentialStore();
+    const adapter = new OpenCodePrimarySessionAdapter(
+      fixture.installation,
+      fixture.settings,
+      fixture.store,
+      credentials,
+      { inspector: new FakeProcessInspector(), launcher, requestTimeoutMs: 200 },
+    );
+    try {
+      await expect(adapter.start()).resolves.toMatchObject({
+        state: 'recovering',
+        message: expect.stringContaining('retained its authority'),
+      });
+      expect(launcher.closes).toBe(1);
+      expect(await fixture.store.exists('primary-session.v1.json')).toBe(true);
+      expect(credentials.removed).toEqual([]);
+      expect(adapter.diagnostics().state).toBe('recorded');
     } finally {
       adapter.dispose();
       await server.close();

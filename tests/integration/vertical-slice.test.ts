@@ -23,6 +23,24 @@ afterEach(async () => {
 });
 
 describe('fake-backed vertical slice', () => {
+  it('preserves a disconnected demo entrypoint until an explicit reconnect', async () => {
+    const { service } = await harness('disconnected');
+    const before = service.getSnapshot();
+    expect(before.ok && before.value.connection.state).toBe('disconnected');
+    await expect(service.sendCaptainMessage({ commandId: 'while-disconnected', text: 'Do not accept this.' })).resolves.toMatchObject({
+      status: 'rejected',
+      error: { code: 'disconnected' },
+    });
+    await expect(service.interruptPrimary({ commandId: 'interrupt-while-disconnected' })).resolves.toMatchObject({
+      status: 'rejected',
+      error: { code: 'disconnected' },
+    });
+
+    await expect(service.retryConnection()).resolves.toEqual({ ok: true, value: undefined });
+    const after = service.getSnapshot();
+    expect(after.ok && after.value.connection.state).toBe('ready');
+  });
+
   it('runs captain request through streaming, delegation, report, and summary in deterministic order', async () => {
     const { service, clock } = await harness();
     const events: AppEvent[] = [];

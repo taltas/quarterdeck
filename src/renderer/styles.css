@@ -14,6 +14,7 @@
   --complete: #246b4e;
   --complete-soft: #e6f3ec;
   --divider: #d8d6cf;
+  --control-border: #78837c;
   --focus: #0b6dcc;
   --captain-row: #ece9e2;
   --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
@@ -36,6 +37,7 @@
   --complete: #7cc49d;
   --complete-soft: #193326;
   --divider: #343c37;
+  --control-border: #8d9891;
   --focus: #78b8ff;
   --captain-row: #252b27;
 }
@@ -57,6 +59,7 @@
     --complete: #7cc49d;
     --complete-soft: #193326;
     --divider: #343c37;
+    --control-border: #8d9891;
     --focus: #78b8ff;
     --captain-row: #252b27;
   }
@@ -77,6 +80,11 @@ body,
 
 html[data-text-size="larger"] {
   font-size: 112.5%;
+}
+
+html[data-screenshot="true"],
+html[data-screenshot="true"] * {
+  forced-color-adjust: none;
 }
 
 body {
@@ -517,7 +525,7 @@ pre {
   min-height: 74px;
   max-height: 180px;
   resize: vertical;
-  border: 1px solid var(--divider);
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   background: var(--surface);
   padding: 11px 12px;
@@ -557,7 +565,7 @@ pre {
 .secondary-button,
 .text-action,
 .artifact-action {
-  border-color: var(--divider);
+  border-color: var(--control-border);
   background: transparent;
   color: var(--text);
 }
@@ -1151,7 +1159,7 @@ legend {
 
 .disabled-select select {
   min-height: 40px;
-  border: 1px solid var(--divider);
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   background: var(--canvas);
   padding: 7px 10px;
@@ -1493,19 +1501,26 @@ legend {
   }
 }
 
+@media (max-width: 620px) {
+  .conversation-header {
+    gap: 8px;
+  }
+
+  .session-state {
+    max-width: 44%;
+    text-align: right;
+  }
+
+  .composer-actions > button {
+    flex: 1 1 auto;
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   button,
   .task-card {
     transition: border-color 140ms ease, background-color 140ms ease, opacity 140ms ease;
   }
-
-  .busy-indicator {
-    animation: busy-spin 900ms linear infinite;
-  }
-}
-
-@keyframes busy-spin {
-  to { transform: rotate(360deg); }
 }
 
 @media (prefers-contrast: more) {

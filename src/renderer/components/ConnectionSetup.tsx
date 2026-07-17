@@ -20,10 +20,10 @@ export function ConnectionSetup({
           <span className="wordmark">Quarterdeck</span>
           <span className="eyebrow">First connection</span>
           <h1 id="setup-heading">Connect Quarterdeck to Firstmate</h1>
-          <p>Choose a Firstmate folder to bring its conversation, Crew, and reports into one local console.</p>
+          <p>Connect one explicit Firstmate code root and home to bring its conversation, Crew, and reports into one local console.</p>
           <button type="button" disabled aria-describedby="folder-support">Choose Firstmate folder</button>
           <p className="support-note" id="folder-support">
-            Folder selection is not available through this connection yet. No files have been changed.
+            Folder selection is not available in-app yet. Relaunch with <code>--firstmate-code-root</code> and <code>--firstmate-home</code>, or use the matching <code>QUARTERDECK_*</code> settings. Ambient <code>FM_HOME</code> is never used as consent.
           </p>
           <p className="privacy-note">Quarterdeck keeps its own state locally and adds no telemetry.</p>
         </section>

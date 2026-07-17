@@ -107,7 +107,7 @@ describe('Quarterdeck renderer', () => {
   it('keeps interleaved live updates associated with the correct worker key', async () => {
     const bridge = createRendererFakeBridge('two-workers');
     render(<App bridge={bridge} />);
-    await screen.findByRole('button', { name: /Review login failure reporting, Working/i });
+    await screen.findByRole('button', { name: /Review login failure reporting.*Working/i });
     const [auth, release] = bridge.inspectSnapshot().fleet.tasks;
     release!.worker = {
       state: 'working',
@@ -126,10 +126,10 @@ describe('Quarterdeck renderer', () => {
     auth!.revision = 'auth-review-live-r2';
     bridge.publishTask(auth!);
 
-    expect(await screen.findByRole('button', { name: /Review login failure reporting, Failed/i })).toHaveTextContent(
+    expect(await screen.findByRole('button', { name: /Review login failure reporting.*Failed/i })).toHaveTextContent(
       'Authentication task failed independently',
     );
-    expect(screen.getByRole('button', { name: /Trace release note generation, Working/i })).toHaveTextContent(
+    expect(screen.getByRole('button', { name: /Trace release note generation.*Working/i })).toHaveTextContent(
       'Release task resumed independently',
     );
   });
@@ -137,7 +137,7 @@ describe('Quarterdeck renderer', () => {
   it('applies task status events without a manual refresh', async () => {
     const bridge = createRendererFakeBridge('one-worker');
     render(<App bridge={bridge} />);
-    expect(await screen.findByRole('button', { name: /Review login failure reporting, Working/i })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /Review login failure reporting.*Working/i })).toBeInTheDocument();
     const task = bridge.inspectSnapshot().fleet.tasks[0]!;
     task.worker = {
       state: 'done',
@@ -148,7 +148,7 @@ describe('Quarterdeck renderer', () => {
     task.queue = { state: 'done' };
     task.revision = 'auth-review-live-complete';
     bridge.publishTask(task);
-    expect(await screen.findByRole('button', { name: /Review login failure reporting, Completed/i })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /Review login failure reporting.*Completed/i })).toBeInTheDocument();
   });
 
   it('keeps concurrent Crew work independently named, grouped, and keyboard navigable', async () => {
@@ -190,6 +190,18 @@ describe('Quarterdeck renderer', () => {
     });
     expect(screen.getAllByRole('button', { name: 'Response sent - waiting for confirmation' }).length).toBeGreaterThan(0);
     expect(screen.getAllByText('Your input is needed').length).toBeGreaterThan(0);
+  });
+
+  it('removes resolved attention only after an authoritative reconciliation', async () => {
+    const user = userEvent.setup();
+    const bridge = createRendererFakeBridge('needs-attention');
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: "Reply with Captain's input" }));
+    await user.type(screen.getByRole('textbox', { name: 'Message Firstmate' }), 'Prioritize end users.{enter}');
+    expect((await screen.findAllByText('Your input is needed')).length).toBeGreaterThan(0);
+
+    bridge.reconcileAttention([]);
+    await waitFor(() => expect(screen.queryByText('Your input is needed')).not.toBeInTheDocument());
   });
 
   it('shows delivery uncertainty without automatically resending', async () => {
@@ -287,7 +299,7 @@ describe('Quarterdeck renderer', () => {
     expect(screen.getByRole('heading', { name: 'Activity' })).toBeInTheDocument();
     expect(screen.getByText('4 observed events')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Inspect worker in cmux' })).toBeDisabled();
-    expect(screen.getByText(/cmux inspection is not available/)).toBeInTheDocument();
+    expect(screen.getByText(/not associated with cmux/)).toBeInTheDocument();
     expect(screen.getByText('Advanced runtime and paths')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /cancel|stop|retry/i })).not.toBeInTheDocument();
 
@@ -380,8 +392,8 @@ describe('Quarterdeck renderer', () => {
       error: { ...errorShape, message },
     });
     await user.click(await screen.findByRole('button', { name: 'Interrupt Firstmate' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(message);
-    expect(screen.getByRole('button', { name: 'Interrupt Firstmate' })).toBeInTheDocument();
+    expect(await screen.findByText(new RegExp(message.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')))).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: status === 'outcome-unknown' ? 'Interrupt uncertain' : 'Interrupt Firstmate' })).toBeInTheDocument();
   });
 
   it('routes queued and live native-notification activations to the requested view', async () => {

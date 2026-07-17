@@ -195,9 +195,10 @@ export class ProductionQuarterdeckService implements QuarterdeckService {
       this.settings,
       this.store,
       credentialStore,
-      { redactor },
+      { redactor, environment },
     );
     this.primary.subscribe((conversation) => this.applyConversation(conversation));
+    this.primary.subscribeConnection((result) => this.applyPrimaryResult(result));
     try {
       const reconnected = await this.primary.reconnect();
       const result = reconnected.state === 'not-found' ? await this.primary.start() : reconnected;
@@ -310,8 +311,18 @@ export class ProductionQuarterdeckService implements QuarterdeckService {
       : {
           ok: false,
           error: {
-            code: result.state === 'observed-only' ? 'external-primary' : 'primary-recovering',
-            message: 'The recorded primary could not be reconnected without starting a replacement.',
+            code:
+              result.state === 'observed-only'
+                ? 'external-primary'
+                : result.state === 'recovering'
+                  ? 'primary-recovering'
+                  : 'disconnected',
+            message:
+              result.state === 'recovering'
+                ? result.message
+                : result.state === 'not-found'
+                  ? 'No recorded primary is available to reconnect. Starting a replacement requires separate action.'
+                  : 'The recorded primary cannot be controlled by Quarterdeck.',
             retryable: result.state !== 'observed-only',
           },
         };
@@ -364,7 +375,7 @@ export class ProductionQuarterdeckService implements QuarterdeckService {
   }
 
   async dispose(): Promise<void> {
-    this.primary?.dispose();
+    await this.primary?.dispose();
     this.fleetSource?.dispose();
     this.subscribers.clear();
     await Promise.all([this.notifications?.flush(), this.logger?.flush()]);

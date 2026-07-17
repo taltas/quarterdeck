@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createRendererFakeBridge } from '../../src/fixtures/renderer-fake-bridge';
@@ -21,7 +21,7 @@ describe('screenshot renderer fixture entry points', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: fixture.viewport.width });
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: fixture.viewport.height });
     render(<App bridge={bridge} />);
-    await screen.findByRole('heading', { name: 'Command surface' });
+    await waitFor(() => expect(document.documentElement.dataset.appReady).toBe('true'));
 
     for (const action of fixture.actions ?? []) {
       if (action.startsWith('open-task:')) {
@@ -35,10 +35,10 @@ describe('screenshot renderer fixture entry points', () => {
     expect(document.documentElement.dataset.theme).toBe(fixture.theme);
     expect(window.innerWidth).toBe(fixture.viewport.width);
     if (fixture.id === 'report') {
-      expect(await screen.findByRole('heading', { name: 'Login failure reporting recommendation' })).toBeInTheDocument();
+      expect(await screen.findByRole('heading', { name: 'Login failure reporting recommendation', level: 1 })).toBeInTheDocument();
     }
     if (fixture.id === 'disconnected' || fixture.id === 'invalid-install') {
-      expect(screen.getAllByRole('status').some((status) => status.textContent?.includes('Conversation is disconnected'))).toBe(true);
+      expect(screen.getByText(/Firstmate (?:is disconnected|could not connect)/i)).toBeInTheDocument();
     }
     if (fixture.id === 'long-content') {
       expect(bridge.inspectSnapshot().conversation.messages.at(-1)?.text.length).toBeGreaterThan(500);

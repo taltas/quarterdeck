@@ -55,14 +55,52 @@ describe('deterministic screenshot entry points', () => {
 
   it('guards the existing capture command to BrowserWindow-only isolated demo state', async () => {
     const script = await readFile(path.join(process.cwd(), 'scripts/capture-screenshots.mjs'), 'utf8');
+    const matrix = JSON.parse(await readFile(path.join(process.cwd(), 'scripts/screenshot-matrix.json'), 'utf8')) as Array<{
+      id: string;
+      scenario: string;
+      theme: string;
+      width: number;
+      height: number;
+    }>;
     const main = await readFile(path.join(process.cwd(), 'src/main/index.ts'), 'utf8');
-    expect(main).toContain('window.webContents.capturePage()');
+    expect(main).toContain('window.webContents.capturePage({');
+    expect(main).toContain('document.getAnimations().forEach((animation) => animation.finish())');
+    expect(main).toContain("app.commandLine.appendSwitch('lang', 'en-US')");
+    expect(main).toContain("if (!demo) throw new Error('--capture-screenshot requires an explicit --demo flag.')");
+    expect(main).toContain('useContentSize: Boolean(screenshot)');
+    expect(main).toContain("capturedImage.resize({ width: options.width, height: options.height, quality: 'best' })");
+    expect(main).toContain("app.commandLine.appendSwitch('force-device-scale-factor', '1')");
+    expect(main).toContain('const gotLock = options.screenshot || app.requestSingleInstanceLock()');
+    expect(main).toContain("app.on('before-quit'");
+    expect(main).toContain('if (shutdownReadyToExit) return');
+    expect(main).toContain('const senderId = window.webContents.id');
+    expect(main).not.toContain('const senderId = mainWindow?.webContents.id');
+    expect(main).toContain('void shutdownApplication(0)');
+    expect(main).toContain('void shutdownApplication(1)');
+    expect(main).toContain('mainWindow?.destroy()');
+    expect(main).toContain("await rm(demoRoot, { recursive: true, force: true })");
     expect(script).toContain('--capture-screenshot=');
     expect(script).toContain('--demo');
     expect(script).toContain('--quarterdeck-data-dir=');
+    expect(script).toContain('--user-data-dir=');
+    expect(script).toContain('--screenshot-width=');
+    expect(script).toContain('--screenshot-height=');
+    expect(script).toContain('defaultTimeoutMs');
+    expect(script).toContain('replaceReleaseSet');
+    expect(matrix.map((item) => item.id)).toEqual([
+      'idle-conversation',
+      'two-workers-dark',
+      'captain-input',
+      'task-failure',
+      'report-available',
+      'dark-theme',
+      'narrow-responsive',
+    ]);
+    expect(matrix.some((item) => item.theme === 'dark')).toBe(true);
+    expect(matrix.some((item) => item.width === 760)).toBe(true);
     expect(script).not.toContain('screencapture');
     expect(script).not.toMatch(/\bcmux\b/u);
-    expect(screenshotIntegrationGap).toContain('does not accept fixture viewport');
+    expect(screenshotIntegrationGap).toContain('principal release matrix');
   });
 
   it('has narrow breakpoints and explicit long-content containment rules', async () => {

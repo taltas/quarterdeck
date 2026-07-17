@@ -6,6 +6,8 @@ export function taskKindLabel(kind: TaskView['kind']): string {
       return 'Ship work';
     case 'scout':
       return 'Scout';
+    case 'secondmate':
+      return 'Domain supervisor';
     case 'captain':
       return "Captain's task";
     case 'unknown':

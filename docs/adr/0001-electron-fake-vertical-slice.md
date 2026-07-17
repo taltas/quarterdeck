@@ -32,6 +32,8 @@ Neither seam contains worker spawn, assignment, merge, teardown, or recovery ope
 
 ## Known Limitations
 
+This is the historical limitation set for the original fake-only milestone. See [ADR 0002](0002-production-local-integration.md) and the current [limitations and roadmap](../limitations-and-roadmap.md) for release status.
+
 - No real OpenCode server is launched and no arbitrary existing primary can be attached.
 - No real `fm-fleet-snapshot.v1` subprocess or filesystem watcher is connected.
 - Native notifications, signing, notarization, cmux focus, and a background helper are not implemented.

@@ -6,7 +6,13 @@ import { AtomicJsonStore } from '../../src/main/persistence/atomic-store';
 import { validateFirstmateInstallation } from '../../src/main/integration/installation';
 import { SafeLogger } from '../../src/main/integration/logger';
 import { credentialEnvironmentValues, Redactor } from '../../src/main/integration/redaction';
-import { loadProductionSettings, productionSettingsSchema } from '../../src/main/integration/settings';
+import {
+  loadProductionSettings,
+  productionSettingsSchema,
+  settingsOverridesFromEnvironment,
+  unconfiguredProductionSettings,
+} from '../../src/main/integration/settings';
+import { openCodeServerEnvironment } from '../../src/main/integration/opencode-primary-session-adapter';
 
 const roots: string[] = [];
 
@@ -32,6 +38,143 @@ afterEach(async () => {
 });
 
 describe('production settings and installation validation', () => {
+  it('requires Quarterdeck-specific consent instead of inheriting an ambient Firstmate home', () => {
+    const ambient = settingsOverridesFromEnvironment({
+      FM_HOME: '/private/live-firstmate',
+      FM_ROOT_OVERRIDE: '/private/live-code',
+      FM_PROJECTS_OVERRIDE: '/private/live-projects',
+    });
+    expect(ambient).not.toHaveProperty('firstmateHome');
+    expect(ambient).not.toHaveProperty('firstmateCodeRoot');
+    expect(ambient).not.toHaveProperty('projectsDirectory');
+
+    expect(settingsOverridesFromEnvironment({
+      QUARTERDECK_FIRSTMATE_HOME: '/explicit/firstmate-home',
+      QUARTERDECK_FIRSTMATE_ROOT: '/explicit/firstmate-code',
+      QUARTERDECK_PROJECTS_DIRECTORY: '/explicit/projects',
+    })).toMatchObject({
+      firstmateHome: '/explicit/firstmate-home',
+      firstmateCodeRoot: '/explicit/firstmate-code',
+      projectsDirectory: '/explicit/projects',
+    });
+  });
+
+  it('does not treat unprovenanced legacy Firstmate paths as consent', async () => {
+    const root = await makeRoot();
+    const store = new AtomicJsonStore(path.join(root, 'app-data'));
+    await store.initialize();
+    await store.write(
+      'production-settings.v1.json',
+      {
+        ...unconfiguredProductionSettings(),
+        firstmateCodeRoot: '/legacy/ambient-code',
+        firstmateHome: '/legacy/ambient-home',
+        projectsDirectory: '/legacy/ambient-projects',
+        defaultModel: 'saved/model',
+        theme: 'dark',
+      },
+      productionSettingsSchema,
+    );
+
+    const settings = await loadProductionSettings({
+      store,
+      homeDirectory: path.join(root, 'empty-user-home'),
+      environment: {
+        PATH: '',
+        FM_ROOT_OVERRIDE: '/legacy/ambient-code',
+        FM_HOME: '/legacy/ambient-home',
+        FM_PROJECTS_OVERRIDE: '/legacy/ambient-projects',
+      },
+    });
+
+    expect(settings).toMatchObject({
+      firstmateCodeRoot: null,
+      firstmateHome: null,
+      projectsDirectory: null,
+      defaultModel: 'saved/model',
+      theme: 'dark',
+    });
+    expect(JSON.parse(await readFile(path.join(root, 'app-data', 'production-settings.v1.json'), 'utf8'))).toMatchObject({
+      firstmatePathProvenance: 'quarterdeck',
+      firstmateCodeRoot: null,
+      firstmateHome: null,
+      projectsDirectory: null,
+    });
+  });
+
+  it('defaults projects under an explicitly supplied new home instead of retaining saved projects', async () => {
+    const root = await makeRoot();
+    const store = new AtomicJsonStore(path.join(root, 'app-data'));
+    const oldHome = path.join(root, 'old-home');
+    const newHome = path.join(root, 'new-home');
+    const oldProjects = path.join(root, 'custom-old-projects');
+    await loadProductionSettings({
+      store,
+      homeDirectory: path.join(root, 'empty-user-home'),
+      environment: { PATH: '' },
+      overrides: {
+        firstmateHome: oldHome,
+        projectsDirectory: oldProjects,
+      },
+    });
+    await expect(
+      loadProductionSettings({
+        store,
+        homeDirectory: path.join(root, 'empty-user-home'),
+        environment: { PATH: '' },
+      }),
+    ).resolves.toMatchObject({ firstmateHome: oldHome, projectsDirectory: oldProjects });
+
+    const equivalentHome = `${oldHome}${path.sep}nested${path.sep}..${path.sep}`;
+    await expect(
+      loadProductionSettings({
+        store,
+        homeDirectory: path.join(root, 'empty-user-home'),
+        environment: { PATH: '' },
+        overrides: { firstmateHome: equivalentHome },
+      }),
+    ).resolves.toMatchObject({ firstmateHome: equivalentHome, projectsDirectory: oldProjects });
+
+    const settings = await loadProductionSettings({
+      store,
+      homeDirectory: path.join(root, 'empty-user-home'),
+      environment: { PATH: '' },
+      overrides: { firstmateHome: newHome },
+    });
+
+    expect(settings.firstmateHome).toBe(newHome);
+    expect(settings.projectsDirectory).toBe(path.join(newHome, 'projects'));
+  });
+
+  it('scopes the OpenCode child environment to explicit paths and approved credentials', () => {
+    const environment = openCodeServerEnvironment(
+      {
+        PATH: '/safe/bin',
+        HOME: '/safe/home',
+        OPENAI_API_KEY: 'approved-provider-value',
+        CMUX_SOCKET_PASSWORD: 'must-not-cross',
+        QUARTERDECK_TEST_PASSWORD: 'must-not-cross-either',
+      },
+      {
+        cwd: '/explicit/firstmate-code',
+        home: '/explicit/firstmate-home',
+        projectsDirectory: '/explicit/firstmate-home/projects',
+        password: 'broker-secret',
+      },
+    );
+    expect(environment).toMatchObject({
+      PATH: '/safe/bin',
+      HOME: '/safe/home',
+      FM_ROOT_OVERRIDE: '/explicit/firstmate-code',
+      FM_HOME: '/explicit/firstmate-home',
+      FM_PROJECTS_OVERRIDE: '/explicit/firstmate-home/projects',
+      OPENCODE_SERVER_PASSWORD: 'broker-secret',
+      OPENAI_API_KEY: 'approved-provider-value',
+    });
+    expect(environment.CMUX_SOCKET_PASSWORD).toBeUndefined();
+    expect(environment.QUARTERDECK_TEST_PASSWORD).toBeUndefined();
+  });
+
   it('discovers only bounded defaults and validates every production setting', async () => {
     const root = await makeRoot();
     const { codeRoot, home } = await makeInstallation(root);

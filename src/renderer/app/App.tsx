@@ -194,6 +194,7 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
   }
 
   const connected = snapshot.connection.state === 'ready';
+  const observedOnly = snapshot.connection.state === 'observed-only';
   const homeLabel = 'homeLabel' in snapshot.connection ? snapshot.connection.homeLabel : 'Not configured';
   const projects = [...new Set(snapshot.fleet.tasks.map((task) => task.project))];
 
@@ -387,8 +388,8 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
       {showConnectionNotice ? (
         <div className={`connection-banner ${connectionError ? 'banner-error' : ''}`} role={connectionError ? 'alert' : 'status'}>
           <span>
-            <strong>{showingSavedState ? 'Showing saved state' : snapshot.connection.state === 'connecting' ? 'Reconnecting to Firstmate' : connected ? 'Live updates are unavailable' : 'Firstmate is disconnected'}</strong>
-            <span>{connectionError?.message ?? (showingSavedState ? `Last updated ${new Date(snapshot.generatedAt).toLocaleString()}.` : 'Conversation is temporarily unavailable. Crew state remains visible.')}</span>
+             <strong>{showingSavedState ? 'Showing saved state' : snapshot.connection.state === 'connecting' ? 'Reconnecting to Firstmate' : observedOnly ? 'External Firstmate session detected' : connected ? 'Live updates are unavailable' : 'Firstmate is disconnected'}</strong>
+             <span>{connectionError?.message ?? (showingSavedState ? `Last updated ${new Date(snapshot.generatedAt).toLocaleString()}.` : observedOnly ? 'Quarterdeck will observe Crew state without starting or sending through another primary.' : 'Conversation is temporarily unavailable. Crew state remains visible.')}</span>
           </span>
           {connectionError?.retryable ? <button type="button" disabled={retrying} onClick={() => void reconnect()}>{retrying ? 'Reconnecting...' : 'Reconnect'}</button> : null}
           {!connectionError && showingSavedState ? <button type="button" disabled={retrying} onClick={() => void retrySetup()}>{retrying ? 'Refreshing...' : 'Refresh'}</button> : null}

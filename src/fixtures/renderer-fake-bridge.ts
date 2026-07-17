@@ -9,6 +9,7 @@ import {
   type FocusTaskResult,
   type InterruptInput,
   type NotificationActivation,
+  type AttentionItem,
   type PublicSettings,
   type PublicSettingsPatch,
   type QuarterdeckBridge,
@@ -154,6 +155,11 @@ export class RendererFakeBridge implements QuarterdeckBridge {
     if (index >= 0) this.snapshot.fleet.tasks[index] = structuredClone(task);
     else this.snapshot.fleet.tasks.push(structuredClone(task));
     this.emit('task.changed', structuredClone(task));
+  }
+
+  reconcileAttention(attention: AttentionItem[]): void {
+    this.snapshot.attention = structuredClone(attention);
+    this.emit('attention.reconciled', structuredClone(attention));
   }
 
   setInterruptReceipt(receipt: CommandReceipt): void {

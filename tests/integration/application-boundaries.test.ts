@@ -99,12 +99,18 @@ describe('isolated application boundaries', () => {
   });
 
   it('keeps production code structurally disconnected from process, socket, and Firstmate lifecycle APIs', async () => {
+    const renderer = await sourceText(path.join(process.cwd(), 'src', 'renderer'));
+    const preload = await sourceText(path.join(process.cwd(), 'src', 'preload'));
     const source = await sourceText(path.join(process.cwd(), 'src'));
-    expect(source).not.toMatch(/node:(?:child_process|net|dgram)|from ['"](?:child_process|net|dgram)['"]/u);
+    expect(renderer).not.toMatch(/node:(?:child_process|net|dgram)|from ['"](?:child_process|net|dgram)['"]/u);
+    expect(preload).not.toMatch(/node:(?:child_process|net|dgram)|from ['"](?:child_process|net|dgram)['"]/u);
     expect(source).not.toMatch(/fm-(?:session-start|spawn|recover|teardown|wake|send)\.sh/u);
-    expect(source).not.toMatch(/\b(?:spawn|execFile|execSync|fork)\s*\(/u);
     expect(source).not.toContain('/Users/taltas/Documents/projects/firstmate');
-    expect(source.match(/process\.env\.[A-Z0-9_]+/gu)).toEqual(['process.env.QUARTERDECK_DATA_DIR']);
+
+    const command = await readFile(path.join(process.cwd(), 'src/main/integration/command.ts'), 'utf8');
+    expect(command).toContain('spawn(request.executable, request.args');
+    expect(command).toContain('shell: false');
+    expect(command).not.toMatch(/\bexec(?:File|Sync)?\s*\(|shell:\s*true/u);
   });
 
   it('recursively excludes distinct canaries from diagnostics, logs, ledgers, and screenshot fixtures', async () => {

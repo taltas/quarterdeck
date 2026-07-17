@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import type {
@@ -34,6 +35,8 @@ const CAPABILITIES: PrimaryCapability[] = [
   'structured-interrupt',
   'conversation-resume',
 ];
+const MAX_EVENT_RECONNECT_ATTEMPTS = 3;
+const SERVER_TERMINATION_GRACE_MS = 2_000;
 
 const primaryManifestSchema = z
   .object({
@@ -76,6 +79,7 @@ const sessionSchema = z
 export interface CredentialStore {
   create(): Promise<{ ref: string; secret: string }>;
   read(ref: string): Promise<string | undefined>;
+  remove(ref: string): Promise<void>;
 }
 
 export class MemoryCredentialStore implements CredentialStore {
@@ -91,6 +95,10 @@ export class MemoryCredentialStore implements CredentialStore {
   async read(ref: string): Promise<string | undefined> {
     return this.values.get(ref);
   }
+
+  async remove(ref: string): Promise<void> {
+    this.values.delete(ref);
+  }
 }
 
 export type OwnedServerProcess = {
@@ -98,7 +106,7 @@ export type OwnedServerProcess = {
   startToken: string;
   executable: string;
   url: string;
-  close(): void;
+  close(): Promise<boolean>;
 };
 
 export interface OpenCodeServerLauncher {
@@ -107,6 +115,7 @@ export interface OpenCodeServerLauncher {
     executable: string;
     cwd: string;
     home: string;
+    projectsDirectory: string;
     password: string;
   }): Promise<OwnedServerProcess>;
 }
@@ -141,14 +150,14 @@ export class SpawnOpenCodeServerLauncher implements OpenCodeServerLauncher {
     return result.stdout.trim().slice(0, 128) || 'unknown';
   }
 
-  launch(input: { executable: string; cwd: string; home: string; password: string }): Promise<OwnedServerProcess> {
-    const additions: Record<string, string | undefined> = {
-      FM_HOME: input.home,
-      FM_ROOT_OVERRIDE: input.cwd,
-      OPENCODE_SERVER_PASSWORD: input.password,
-    };
-    for (const name of HARNESS_SECRET_ALLOWLIST) additions[name] = this.environment[name];
-    const env = safeChildEnvironment(this.environment, additions);
+  launch(input: {
+    executable: string;
+    cwd: string;
+    home: string;
+    projectsDirectory: string;
+    password: string;
+  }): Promise<OwnedServerProcess> {
+    const env = openCodeServerEnvironment(this.environment, input);
 
     return new Promise((resolve, reject) => {
       const child = spawn(
@@ -165,12 +174,50 @@ export class SpawnOpenCodeServerLauncher implements OpenCodeServerLauncher {
       );
       let output = '';
       let settled = false;
+      let exited = false;
+      let resolveExit: (() => void) | undefined;
+      let closePromise: Promise<boolean> | undefined;
+      let ownedIdentity: { pid: number; startToken: string; executable: string } | undefined;
+      const exitPromise = new Promise<void>((resolve) => {
+        resolveExit = resolve;
+      });
+      const markExited = (): void => {
+        if (exited) return;
+        exited = true;
+        resolveExit?.();
+      };
+      const waitForExit = (timeoutMs: number): Promise<boolean> => {
+        if (exited) return Promise.resolve(true);
+        return new Promise((resolve) => {
+          let finished = false;
+          const finish = (value: boolean): void => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(timer);
+            resolve(value);
+          };
+          const timer = setTimeout(() => finish(false), timeoutMs);
+          timer.unref();
+          void exitPromise.then(() => finish(true));
+        });
+      };
+      const closeChild = async (): Promise<boolean> => {
+        if (exited || !child.pid) return true;
+        child.kill('SIGTERM');
+        if (await waitForExit(SERVER_TERMINATION_GRACE_MS)) return true;
+        child.kill('SIGKILL');
+        if (await waitForExit(SERVER_TERMINATION_GRACE_MS)) return true;
+        if (!ownedIdentity) return false;
+        return !processMatches(await this.inspector.inspect(ownedIdentity.pid), ownedIdentity);
+      };
       const finishError = (message: string): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        child.kill('SIGTERM');
-        reject(new Error(message));
+        void closeChild().then(
+          () => reject(new Error(message)),
+          () => reject(new Error(message)),
+        );
       };
       const inspectOutput = async (chunk: Buffer): Promise<void> => {
         if (settled) return;
@@ -193,23 +240,32 @@ export class SpawnOpenCodeServerLauncher implements OpenCodeServerLauncher {
           return;
         }
         const identity = await this.inspector.inspect(child.pid);
+        if (settled) return;
         if (identity.state !== 'live') {
           finishError('OpenCode process identity could not be established.');
           return;
         }
+        ownedIdentity = identity;
         settled = true;
         clearTimeout(timer);
         child.unref();
-        let closed = false;
         resolve({
           pid: child.pid,
           startToken: identity.startToken,
           executable: input.executable,
           url: url.toString().replace(/\/$/u, ''),
           close: () => {
-            if (closed) return;
-            closed = true;
-            child.kill('SIGTERM');
+            closePromise ??= closeChild().then(
+              (terminated) => {
+                if (!terminated) closePromise = undefined;
+                return terminated;
+              },
+              (error: unknown) => {
+                closePromise = undefined;
+                throw error;
+              },
+            );
+            return closePromise;
           },
         });
       };
@@ -219,12 +275,32 @@ export class SpawnOpenCodeServerLauncher implements OpenCodeServerLauncher {
         output += chunk.toString('utf8');
         if (Buffer.byteLength(output) > 65_536) finishError('OpenCode startup output exceeded the safe limit.');
       });
-      child.once('error', () => finishError('The configured OpenCode executable could not be started.'));
-      child.once('exit', () => finishError('OpenCode exited before its loopback server was ready.'));
+      child.once('error', () => {
+        if (!child.pid) markExited();
+        finishError('The configured OpenCode executable could not be started.');
+      });
+      child.once('exit', () => {
+        markExited();
+        finishError('OpenCode exited before its loopback server was ready.');
+      });
       const timer = setTimeout(() => finishError('OpenCode did not start its loopback server in time.'), 15_000);
       timer.unref();
     });
   }
+}
+
+export function openCodeServerEnvironment(
+  environment: NodeJS.ProcessEnv,
+  input: { cwd: string; home: string; projectsDirectory: string; password: string },
+): NodeJS.ProcessEnv {
+  const additions: Record<string, string | undefined> = {
+    FM_HOME: input.home,
+    FM_ROOT_OVERRIDE: input.cwd,
+    FM_PROJECTS_OVERRIDE: input.projectsDirectory,
+    OPENCODE_SERVER_PASSWORD: input.password,
+  };
+  for (const name of HARNESS_SECRET_ALLOWLIST) additions[name] = environment[name];
+  return safeChildEnvironment(environment, additions);
 }
 
 class ProtocolError extends Error {
@@ -314,10 +390,20 @@ class OpenCodeProtocolClient {
     onDisconnect: () => void,
   ): Promise<() => void> {
     const controller = new AbortController();
-    const response = await fetch(new URL('/api/event', this.endpoint), {
-      headers: this.headers(),
-      signal: controller.signal,
-    });
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    timer.unref();
+    let response: Response;
+    try {
+      response = await fetch(new URL('/api/event', this.endpoint), {
+        headers: this.headers(),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      controller.abort();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
     if (!response.ok || !response.body) {
       controller.abort();
       throw new ProtocolError(response.status, 'OpenCode structured events are unavailable.');
@@ -457,6 +543,7 @@ function supportedOpenCodeVersion(raw: string): boolean {
 
 export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
   private readonly listeners = new Set<(conversation: ConversationView) => void>();
+  private readonly connectionListeners = new Set<(result: PrimaryConnectionResult) => void>();
   private readonly diagnosticsRing: string[] = [];
   private readonly ownership: HomeOwnershipLock;
   private readonly inspector: ProcessInspector;
@@ -466,11 +553,17 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
   private client: OpenCodeProtocolClient | undefined;
   private conversation: ConversationView | undefined;
   private ownedServer: OwnedServerProcess | undefined;
+  private unrecordedOwnedServer: { server: OwnedServerProcess; manifest: PrimaryManifest } | undefined;
   private stopEvents: (() => void) | undefined;
   private eventRetryTimer: NodeJS.Timeout | undefined;
+  private eventReconnectAttempts = 0;
+  private eventConnectionUnavailable = false;
+  private eventObservationGeneration = 0;
   private reconcileInFlight: Promise<ConversationView> | undefined;
   private reconcileQueued = false;
   private startInFlight: Promise<PrimaryConnectionResult> | undefined;
+  private connectionOperationTail: Promise<void> = Promise.resolve();
+  private disposeInFlight: Promise<void> | undefined;
   private disposed = false;
   private ownershipAcquired = false;
   private observedSessionState: ConversationView['sessionState'] | undefined;
@@ -486,10 +579,11 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
       launcher?: OpenCodeServerLauncher;
       requestTimeoutMs?: number;
       redactor?: Redactor;
+      environment?: NodeJS.ProcessEnv;
     } = {},
   ) {
     this.inspector = options.inspector ?? new SystemProcessInspector();
-    this.launcher = options.launcher ?? new SpawnOpenCodeServerLauncher(this.inspector);
+    this.launcher = options.launcher ?? new SpawnOpenCodeServerLauncher(this.inspector, undefined, options.environment);
     this.ownership = new HomeOwnershipLock(store.getRoot(), installation.home);
     this.requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
     this.redactor = options.redactor ?? new Redactor({ privatePaths: [installation.home, installation.codeRoot] });
@@ -536,7 +630,11 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
     return this.connectManifest(manifest);
   }
 
-  async reconnect(): Promise<PrimaryConnectionResult> {
+  reconnect(): Promise<PrimaryConnectionResult> {
+    return this.runConnectionOperation(() => this.reconnectNow());
+  }
+
+  private async reconnectNow(): Promise<PrimaryConnectionResult> {
     if (!(await this.acquireOwnership())) return { state: 'observed-only', reason: 'ownership-ambiguous' };
     await this.loadLedger();
     const manifest = await this.store.read('primary-session.v1.json', primaryManifestSchema);
@@ -561,10 +659,17 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
     return () => this.listeners.delete(listener);
   }
 
+  subscribeConnection(listener: (result: PrimaryConnectionResult) => void): () => void {
+    this.connectionListeners.add(listener);
+    return () => this.connectionListeners.delete(listener);
+  }
+
   async sendCaptainMessage(input: SendMessageInput): Promise<CommandReceipt> {
     const existing = this.ledger.records[input.commandId];
     if (existing) return this.receiptForExisting(input.commandId, existing);
-    if (!this.client || !this.manifest?.sessionId) return this.disconnectedReceipt(input.commandId);
+    if (this.eventConnectionUnavailable || !this.client || !this.manifest?.sessionId) {
+      return this.disconnectedReceipt(input.commandId);
+    }
     const messageId = messageIdFor(this.manifest.sessionId, input.commandId);
     this.ledger.records[input.commandId] = { kind: 'send', status: 'dispatching', messageId };
     await this.persistLedger();
@@ -610,7 +715,9 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
   async interrupt(input: InterruptInput): Promise<CommandReceipt> {
     const existing = this.ledger.records[input.commandId];
     if (existing) return this.receiptForExisting(input.commandId, existing);
-    if (!this.client || !this.manifest?.sessionId) return this.disconnectedReceipt(input.commandId);
+    if (this.eventConnectionUnavailable || !this.client || !this.manifest?.sessionId) {
+      return this.disconnectedReceipt(input.commandId);
+    }
     this.ledger.records[input.commandId] = { kind: 'interrupt', status: 'dispatching' };
     await this.persistLedger();
     try {
@@ -640,27 +747,36 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
     if (!manifest) return false;
     const processState = await this.inspector.inspect(manifest.pid);
     if (!processMatches(processState, manifest)) return false;
-    if (this.ownedServer) this.ownedServer.close();
-    else process.kill(manifest.pid, 'SIGTERM');
+    if (this.ownedServer) {
+      if (!(await this.ownedServer.close())) return false;
+      this.ownedServer = undefined;
+    } else {
+      process.kill(manifest.pid, 'SIGTERM');
+    }
+    this.eventObservationGeneration += 1;
     this.stopEvents?.();
+    if (this.eventRetryTimer) clearTimeout(this.eventRetryTimer);
+    this.eventRetryTimer = undefined;
     this.client = undefined;
+    this.eventConnectionUnavailable = true;
     return true;
   }
 
   diagnostics(): { state: string; entries: string[] } {
     return {
-      state: this.client ? 'connected' : this.manifest ? 'recorded' : 'disconnected',
+      state: this.client && !this.eventConnectionUnavailable ? 'connected' : this.manifest ? 'recorded' : 'disconnected',
       entries: [...this.diagnosticsRing],
     };
   }
 
-  dispose(): void {
+  dispose(): Promise<void> {
+    if (this.disposeInFlight) return this.disposeInFlight;
     this.disposed = true;
-    this.stopEvents?.();
-    this.stopEvents = undefined;
-    if (this.eventRetryTimer) clearTimeout(this.eventRetryTimer);
+    this.stopEventObservation();
     this.listeners.clear();
-    this.ownership.release();
+    this.connectionListeners.clear();
+    this.disposeInFlight = this.finishDispose();
+    return this.disposeInFlight;
   }
 
   private async startNew(): Promise<PrimaryConnectionResult> {
@@ -670,12 +786,16 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
       return { state: 'recovering', message: 'A supported OpenCode executable is not configured.' };
     }
     const recorded = await this.store.read('primary-session.v1.json', primaryManifestSchema);
+    let reusableSessionId: string | undefined;
     if (recorded) {
       const recordedProcess = await this.inspector.inspect(recorded.pid);
       if (recordedProcess.state !== 'absent') {
         return recordedProcess.state === 'ambiguous' || !processMatches(recordedProcess, recorded)
           ? { state: 'observed-only', reason: 'ownership-ambiguous' }
           : { state: 'recovering', message: 'A recorded Quarterdeck primary already exists; reconnect it explicitly.' };
+      }
+      if (recorded.home === this.installation.home && recorded.codeRoot === this.installation.codeRoot) {
+        reusableSessionId = recorded.sessionId ?? undefined;
       }
     }
     const external = await observeFirstmatePrimary(this.installation.home, this.inspector);
@@ -684,23 +804,21 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
 
     await this.probe();
     const credential = await this.credentialStore.create();
-    const server = await this.launcher.launch({
-      executable: this.settings.executablePath,
-      cwd: this.installation.codeRoot,
-      home: this.installation.home,
-      password: credential.secret,
-    });
-    this.ownedServer = server;
-    const externalAfterLaunch = await observeFirstmatePrimary(this.installation.home, this.inspector);
-    if (externalAfterLaunch.state !== 'absent' && !(externalAfterLaunch.state === 'live' && externalAfterLaunch.pid === server.pid)) {
-      server.close();
-      this.ownedServer = undefined;
-      return {
-        state: 'observed-only',
-        reason: externalAfterLaunch.state === 'live' ? 'external-primary' : 'ownership-ambiguous',
-      };
+    let server: OwnedServerProcess;
+    try {
+      server = await this.launcher.launch({
+        executable: this.settings.executablePath,
+        cwd: this.installation.codeRoot,
+        home: this.installation.home,
+        projectsDirectory: this.installation.projectsDirectory,
+        password: credential.secret,
+      });
+    } catch (error) {
+      await this.credentialStore.remove(credential.ref);
+      throw error;
     }
-    const sessionId = `ses_${randomBytes(16).toString('hex')}`;
+    this.ownedServer = server;
+    const sessionId = reusableSessionId ?? `ses_${randomBytes(16).toString('hex')}`;
     const manifest: PrimaryManifest = {
       schema: 'qd.primary-session.v1',
       homeHash: createHash('sha256').update(this.installation.home).digest('hex'),
@@ -716,19 +834,70 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
       createdAt: new Date().toISOString(),
     };
     this.manifest = manifest;
-    await this.store.write('primary-session.v1.json', manifest, primaryManifestSchema);
+    try {
+      await this.store.write('primary-session.v1.json', manifest, primaryManifestSchema);
+    } catch (error) {
+      const cleaned = await this.cleanupRejectedStart(server, manifest);
+      if (!cleaned) {
+        const persisted = await this.persistManifestAuthority(server, manifest);
+        this.recordDiagnostic('primary-start manifest-persistence-failed cleanup-unconfirmed');
+        return {
+          state: 'recovering',
+          message: persisted
+            ? 'Quarterdeck retained authority for an OpenCode server that could not be stopped.'
+            : 'Quarterdeck could not persist or safely stop the replacement OpenCode server.',
+        };
+      }
+      throw error;
+    }
+    const externalAfterLaunch = await observeFirstmatePrimary(this.installation.home, this.inspector);
+    if (externalAfterLaunch.state !== 'absent' && !(externalAfterLaunch.state === 'live' && externalAfterLaunch.pid === server.pid)) {
+      const cleaned = await this.cleanupRejectedStart(server, manifest);
+      if (!cleaned) {
+        return {
+          state: 'recovering',
+          message: 'The replacement OpenCode server could not be stopped; Quarterdeck retained its authority.',
+        };
+      }
+      return {
+        state: 'observed-only',
+        reason: externalAfterLaunch.state === 'live' ? 'external-primary' : 'ownership-ambiguous',
+      };
+    }
     const client = new OpenCodeProtocolClient(server.url, credential.secret, this.requestTimeoutMs);
     try {
       await client.health();
-      const createdSessionId = await client.createSession({
-        id: sessionId,
-        directory: this.installation.codeRoot,
-        profile: this.settings.defaultProfile,
-        model: this.settings.defaultModel,
-      });
-      if (createdSessionId !== sessionId) throw new Error('OpenCode did not preserve the requested session identity.');
+      let sessionExists = false;
+      if (reusableSessionId) {
+        try {
+          await client.getSession(sessionId);
+          sessionExists = true;
+        } catch (error) {
+          if (!(error instanceof ProtocolError) || error.status !== 404) throw error;
+        }
+      }
+      if (!sessionExists) {
+        const createdSessionId = await client.createSession({
+          id: sessionId,
+          directory: this.installation.codeRoot,
+          profile: this.settings.defaultProfile,
+          model: this.settings.defaultModel,
+        });
+        if (createdSessionId !== sessionId) throw new Error('OpenCode did not preserve the requested session identity.');
+      }
       await this.store.write('primary-session.v1.json', manifest, primaryManifestSchema);
-      return await this.connectClient(manifest, client);
+      const result = await this.connectClient(manifest, client);
+      if (result.state === 'observed-only') {
+        const cleaned = await this.cleanupRejectedStart(server, manifest);
+        this.recordDiagnostic('primary-start rejected-session-directory');
+        if (!cleaned) {
+          return {
+            state: 'recovering',
+            message: 'The mismatched OpenCode replacement could not be stopped; Quarterdeck retained its authority.',
+          };
+        }
+      }
+      return result;
     } catch {
       this.recordDiagnostic('primary-start recovering-after-server-launch');
       return { state: 'recovering', message: 'OpenCode started, but its structured session is not ready.' };
@@ -769,48 +938,129 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
     }
     this.manifest = manifest;
     this.client = client;
+    this.eventConnectionUnavailable = true;
     this.observedSessionState = undefined;
     try {
-      await this.startEventObservation();
+      const eventGeneration = await this.startEventObservation();
       const conversation = await this.reconcile();
       await this.reconcile();
+      if (!this.eventObservationIsActive(eventGeneration)) throw new Error('OpenCode event observation disconnected.');
+      this.eventReconnectAttempts = 0;
+      this.eventConnectionUnavailable = false;
       this.recordDiagnostic('connection-reconciled');
       return { state: 'connected', conversation, capabilities: [...CAPABILITIES] };
     } catch (error) {
+      this.eventObservationGeneration += 1;
       this.stopEvents?.();
       this.stopEvents = undefined;
+      if (this.eventRetryTimer) clearTimeout(this.eventRetryTimer);
+      this.eventRetryTimer = undefined;
       this.client = undefined;
       throw error;
     }
   }
 
-  private async startEventObservation(): Promise<void> {
+  private async startEventObservation(): Promise<number> {
+    if (this.eventRetryTimer) {
+      clearTimeout(this.eventRetryTimer);
+      this.eventRetryTimer = undefined;
+    }
+    const generation = ++this.eventObservationGeneration;
     this.stopEvents?.();
-    if (!this.client) return;
-    this.stopEvents = await this.client.openEvents(
-      (event) => this.handleEvent(event),
+    this.stopEvents = undefined;
+    if (!this.client) throw new Error('Primary session is disconnected.');
+    let established = false;
+    let disconnected = false;
+    const stop = await this.client.openEvents(
+      (event) => {
+        if (generation === this.eventObservationGeneration) this.handleEvent(event);
+      },
       () => {
-        if (this.disposed) return;
-        this.observedSessionState = undefined;
-        this.recordDiagnostic('structured-event-stream-disconnected');
-        this.eventRetryTimer = setTimeout(() => void this.restartEvents(), 1_000);
-        this.eventRetryTimer.unref();
+        disconnected = true;
+        if (established) this.handleEventObservationDisconnect(generation);
       },
     );
+    if (disconnected || generation !== this.eventObservationGeneration) {
+      stop();
+      throw new Error('OpenCode event observation disconnected.');
+    }
+    this.stopEvents = stop;
+    established = true;
+    return generation;
   }
 
-  private async restartEvents(): Promise<void> {
-    if (this.disposed || !this.client) return;
+  private restartEvents(): Promise<void> {
+    return this.runConnectionOperation(() => this.restartEventsNow());
+  }
+
+  private async restartEventsNow(): Promise<void> {
+    if (this.disposed || !this.client || !this.eventConnectionUnavailable) return;
+    this.eventRetryTimer = undefined;
     try {
-      this.observedSessionState = undefined;
-      await this.startEventObservation();
-      await this.reconcile();
-    } catch {
-      if (!this.disposed) {
-        this.eventRetryTimer = setTimeout(() => void this.restartEvents(), 2_000);
-        this.eventRetryTimer.unref();
+      if (!this.manifest || !processMatches(await this.inspector.inspect(this.manifest.pid), this.manifest)) {
+        this.markEventConnectionUnavailable();
+        return;
       }
+      this.observedSessionState = undefined;
+      const eventGeneration = await this.startEventObservation();
+      const conversation = await this.reconcile();
+      if (!this.eventObservationIsActive(eventGeneration)) throw new Error('OpenCode event observation disconnected.');
+      this.eventReconnectAttempts = 0;
+      this.eventConnectionUnavailable = false;
+      this.recordDiagnostic('structured-event-stream-reconnected');
+      this.publishConnection({ state: 'connected', conversation, capabilities: [...CAPABILITIES] });
+    } catch {
+      this.eventReconnectAttempts += 1;
+      this.recordDiagnostic(`structured-event-reconnect-failed attempt=${this.eventReconnectAttempts}`);
+      if (this.eventReconnectAttempts >= MAX_EVENT_RECONNECT_ATTEMPTS) this.markEventConnectionUnavailable();
+      else if (!this.disposed) this.scheduleEventRestart(2_000);
     }
+  }
+
+  private scheduleEventRestart(delayMs: number): void {
+    if (this.disposed || !this.client) return;
+    if (this.eventRetryTimer) clearTimeout(this.eventRetryTimer);
+    this.eventRetryTimer = setTimeout(() => void this.restartEvents(), delayMs);
+    this.eventRetryTimer.unref();
+  }
+
+  private handleEventObservationDisconnect(generation: number): void {
+    if (this.disposed || generation !== this.eventObservationGeneration) return;
+    this.stopEvents = undefined;
+    this.observedSessionState = undefined;
+    this.recordDiagnostic('structured-event-stream-disconnected');
+    if (!this.eventConnectionUnavailable) {
+      this.eventConnectionUnavailable = true;
+      this.eventReconnectAttempts = 0;
+      this.publishConnection({
+        state: 'recovering',
+        message: 'The OpenCode event connection was lost; Quarterdeck is reconnecting it.',
+      });
+    }
+    this.scheduleEventRestart(1_000);
+  }
+
+  private eventObservationIsActive(generation: number): boolean {
+    return generation === this.eventObservationGeneration && Boolean(this.stopEvents);
+  }
+
+  private markEventConnectionUnavailable(): void {
+    if (this.eventRetryTimer) clearTimeout(this.eventRetryTimer);
+    this.eventRetryTimer = undefined;
+    this.eventObservationGeneration += 1;
+    this.stopEvents?.();
+    this.stopEvents = undefined;
+    this.client = undefined;
+    this.eventConnectionUnavailable = true;
+    this.recordDiagnostic('structured-event-connection-unavailable');
+    this.publishConnection({
+      state: 'recovering',
+      message: 'The owned OpenCode primary became unavailable. Reconnect it explicitly to continue.',
+    });
+  }
+
+  private publishConnection(result: PrimaryConnectionResult): void {
+    for (const listener of this.connectionListeners) listener(result);
   }
 
   private readonly seenEventIds = new Set<string>();
@@ -966,6 +1216,91 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
     const entries = Object.entries(this.ledger.records).slice(-2_000);
     this.ledger.records = Object.fromEntries(entries);
     await this.store.write('primary-command-ledger.v1.json', this.ledger, commandLedgerSchema);
+  }
+
+  private runConnectionOperation<T>(operation: () => Promise<T>): Promise<T> {
+    const previous = this.connectionOperationTail;
+    let release: () => void = () => undefined;
+    this.connectionOperationTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return previous.then(operation).finally(release);
+  }
+
+  private stopEventObservation(): void {
+    this.eventObservationGeneration += 1;
+    this.stopEvents?.();
+    this.stopEvents = undefined;
+    if (this.eventRetryTimer) clearTimeout(this.eventRetryTimer);
+    this.eventRetryTimer = undefined;
+  }
+
+  private async finishDispose(): Promise<void> {
+    try {
+      if (this.startInFlight) await this.startInFlight.catch(() => undefined);
+      this.stopEventObservation();
+      await this.cleanupUnrecordedServerOnDispose();
+    } finally {
+      this.ownership.release();
+    }
+  }
+
+  private async persistManifestAuthority(server: OwnedServerProcess, manifest: PrimaryManifest): Promise<boolean> {
+    try {
+      await this.store.write('primary-session.v1.json', manifest, primaryManifestSchema);
+      if (this.unrecordedOwnedServer?.server === server) this.unrecordedOwnedServer = undefined;
+      return true;
+    } catch {
+      this.unrecordedOwnedServer = { server, manifest };
+      return false;
+    }
+  }
+
+  private async cleanupUnrecordedServerOnDispose(): Promise<void> {
+    const unrecorded = this.unrecordedOwnedServer;
+    if (!unrecorded) return;
+    let terminated = false;
+    try {
+      terminated = await unrecorded.server.close();
+    } catch {
+      this.recordDiagnostic('primary-dispose unrecorded-server-close-failed');
+    }
+    if (!terminated) {
+      if (!(await this.persistManifestAuthority(unrecorded.server, unrecorded.manifest))) {
+        this.recordDiagnostic('primary-dispose unrecorded-server-authority-unavailable');
+      }
+      return;
+    }
+    if (this.ownedServer === unrecorded.server) this.ownedServer = undefined;
+    if (this.manifest?.generation === unrecorded.manifest.generation) this.manifest = undefined;
+    this.unrecordedOwnedServer = undefined;
+    try {
+      const recorded = await this.store.read('primary-session.v1.json', primaryManifestSchema);
+      if (recorded?.generation === unrecorded.manifest.generation) {
+        await rm(path.join(this.store.getRoot(), 'primary-session.v1.json'), { force: true });
+      }
+      await this.credentialStore.remove(unrecorded.manifest.credentialRef);
+    } catch {
+      this.recordDiagnostic('primary-dispose unrecorded-server-state-cleanup-failed');
+    }
+  }
+
+  private async cleanupRejectedStart(server: OwnedServerProcess, manifest: PrimaryManifest): Promise<boolean> {
+    try {
+      if (!(await server.close())) return false;
+    } catch {
+      this.recordDiagnostic('primary-start rejected-server-close-failed');
+      return false;
+    }
+    if (this.ownedServer === server) this.ownedServer = undefined;
+    if (this.unrecordedOwnedServer?.server === server) this.unrecordedOwnedServer = undefined;
+    if (this.manifest?.generation === manifest.generation) this.manifest = undefined;
+    const recorded = await this.store.read('primary-session.v1.json', primaryManifestSchema);
+    if (recorded?.generation === manifest.generation) {
+      await rm(path.join(this.store.getRoot(), 'primary-session.v1.json'), { force: true });
+    }
+    await this.credentialStore.remove(manifest.credentialRef);
+    return true;
   }
 
   private recordDiagnostic(message: string): void {

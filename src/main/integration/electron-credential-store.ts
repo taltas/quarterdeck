@@ -39,4 +39,11 @@ export class ElectronCredentialStore implements CredentialStore {
       return undefined;
     }
   }
+
+  async remove(ref: string): Promise<void> {
+    const state = await this.store.read('encrypted-credentials.v1.json', credentialFileSchema);
+    if (!state?.values[ref]) return;
+    delete state.values[ref];
+    await this.store.write('encrypted-credentials.v1.json', state, credentialFileSchema);
+  }
 }

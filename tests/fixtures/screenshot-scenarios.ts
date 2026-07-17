@@ -78,4 +78,4 @@ export function prepareScreenshotFixture(fixture: ScreenshotFixture): AppSnapsho
 }
 
 export const screenshotIntegrationGap =
-  'The installed stack can capture an Electron BrowserWindow, but the production screenshot entry point does not accept fixture viewport or invalid-install/long-content scenarios.';
+  'The packaged capture entry point covers the principal release matrix; invalid-install and long-content remain component-level safety fixtures.';

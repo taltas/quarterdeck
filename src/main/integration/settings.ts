@@ -46,6 +46,11 @@ export const productionSettingsSchema = z
   .strict();
 export type ProductionSettings = z.infer<typeof productionSettingsSchema>;
 
+const productionSettingsFileSchema = productionSettingsSchema
+  .extend({ firstmatePathProvenance: z.literal('quarterdeck') })
+  .strict();
+const readableProductionSettingsFileSchema = z.union([productionSettingsFileSchema, productionSettingsSchema]);
+
 export type ProductionSettingsOverrides = Partial<{
   firstmateCodeRoot: string;
   firstmateHome: string;
@@ -84,14 +89,20 @@ async function existingDirectory(candidate: string): Promise<string | undefined>
   }
 }
 
+function equivalentPaths(left: string | null | undefined, right: string | null | undefined): boolean {
+  return left !== null && left !== undefined && right !== null && right !== undefined
+    ? path.normalize(path.resolve(left)) === path.normalize(path.resolve(right))
+    : left === right;
+}
+
 export function settingsOverridesFromEnvironment(environment: NodeJS.ProcessEnv): ProductionSettingsOverrides {
   const result: ProductionSettingsOverrides = {};
   const assign = <K extends keyof ProductionSettingsOverrides>(key: K, value: ProductionSettingsOverrides[K] | undefined) => {
     if (value !== undefined && value !== '') result[key] = value;
   };
-  assign('firstmateCodeRoot', environment.QUARTERDECK_FIRSTMATE_ROOT ?? environment.FM_ROOT_OVERRIDE);
-  assign('firstmateHome', environment.QUARTERDECK_FIRSTMATE_HOME ?? environment.FM_HOME);
-  assign('projectsDirectory', environment.QUARTERDECK_PROJECTS_DIRECTORY ?? environment.FM_PROJECTS_OVERRIDE);
+  assign('firstmateCodeRoot', environment.QUARTERDECK_FIRSTMATE_ROOT);
+  assign('firstmateHome', environment.QUARTERDECK_FIRSTMATE_HOME);
+  assign('projectsDirectory', environment.QUARTERDECK_PROJECTS_DIRECTORY);
   assign('executablePath', environment.QUARTERDECK_OPENCODE_EXECUTABLE);
   assign('defaultModel', environment.QUARTERDECK_DEFAULT_MODEL);
   assign('defaultProfile', environment.QUARTERDECK_DEFAULT_PROFILE);
@@ -126,16 +137,31 @@ export async function loadProductionSettings(options: {
   homeDirectory?: string;
 }): Promise<ProductionSettings> {
   await options.store.initialize();
-  const saved = await options.store.read('production-settings.v1.json', productionSettingsSchema);
+  const savedFile = await options.store.read('production-settings.v1.json', readableProductionSettingsFileSchema);
+  const firstmatePathsWereSavedByQuarterdeck = savedFile !== undefined && 'firstmatePathProvenance' in savedFile;
+  let saved: ProductionSettings | undefined;
+  if (savedFile) {
+    if ('firstmatePathProvenance' in savedFile) {
+      const { firstmatePathProvenance: _firstmatePathProvenance, ...savedSettings } = savedFile;
+      saved = productionSettingsSchema.parse(savedSettings);
+    } else {
+      saved = savedFile;
+    }
+  }
+  const savedFirstmatePaths = firstmatePathsWereSavedByQuarterdeck ? saved : undefined;
   const environment = options.environment ?? process.env;
   const environmentOverrides = settingsOverridesFromEnvironment(environment);
   const overrides = { ...environmentOverrides, ...options.overrides };
   const homeDirectory = options.homeDirectory ?? os.homedir();
   const discoveredRoot =
     overrides.firstmateCodeRoot ??
-    saved?.firstmateCodeRoot ??
+    savedFirstmatePaths?.firstmateCodeRoot ??
     (await existingDirectory(path.join(homeDirectory, 'Documents', 'projects', 'firstmate')));
-  const discoveredHome = overrides.firstmateHome ?? saved?.firstmateHome;
+  const discoveredHome = overrides.firstmateHome ?? savedFirstmatePaths?.firstmateHome;
+  const savedOrDefaultProjects =
+    overrides.firstmateHome !== undefined && !equivalentPaths(overrides.firstmateHome, savedFirstmatePaths?.firstmateHome)
+      ? path.join(overrides.firstmateHome, 'projects')
+      : savedFirstmatePaths?.projectsDirectory;
   const executable =
     overrides.executablePath ?? saved?.executablePath ?? (await executableOnPath('opencode', environment));
   const cmuxExecutable =
@@ -149,7 +175,9 @@ export async function loadProductionSettings(options: {
     firstmateCodeRoot: discoveredRoot ?? null,
     firstmateHome: discoveredHome ?? null,
     projectsDirectory:
-      overrides.projectsDirectory ?? saved?.projectsDirectory ?? (discoveredHome ? path.join(discoveredHome, 'projects') : null),
+      overrides.projectsDirectory ??
+      savedOrDefaultProjects ??
+      (discoveredHome ? path.join(discoveredHome, 'projects') : null),
     preferredHarness: overrides.preferredHarness ?? saved?.preferredHarness ?? 'opencode',
     executablePath: executable ?? null,
     defaultModel: overrides.defaultModel ?? saved?.defaultModel ?? null,
@@ -173,12 +201,20 @@ export async function loadProductionSettings(options: {
     theme: saved?.theme ?? 'system',
     textSize: saved?.textSize ?? 'default',
   });
-  await options.store.write('production-settings.v1.json', settings, productionSettingsSchema);
+  await options.store.write(
+    'production-settings.v1.json',
+    { ...settings, firstmatePathProvenance: 'quarterdeck' },
+    productionSettingsFileSchema,
+  );
   return settings;
 }
 
 export async function saveProductionSettings(store: AtomicJsonStore, settings: ProductionSettings): Promise<void> {
-  await store.write('production-settings.v1.json', settings, productionSettingsSchema);
+  await store.write(
+    'production-settings.v1.json',
+    { ...settings, firstmatePathProvenance: 'quarterdeck' },
+    productionSettingsFileSchema,
+  );
 }
 
 export function unconfiguredProductionSettings(): ProductionSettings {
