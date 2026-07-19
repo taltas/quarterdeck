@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ArtifactDocument,
   ArtifactRef,
@@ -182,6 +182,11 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
     [bridge],
   );
 
+  const openExternalRef = useRef<(url: string) => Promise<void>>(null!);
+  const openArtifactByIdRef = useRef<(artifactId: string) => void>(null!);
+  const stableOpenExternal = useCallback((url: string) => openExternalRef.current(url), []);
+  const stableOpenArtifactById = useCallback((artifactId: string) => openArtifactByIdRef.current(artifactId), []);
+
   if (!snapshot) {
     return <ConnectionSetup error={error} retrying={retrying} onRetry={() => void retrySetup()} />;
   }
@@ -281,6 +286,9 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
     if (artifact && task) openArtifact(artifact, task);
     else void openReport(artifactId);
   };
+
+  openExternalRef.current = openExternal;
+  openArtifactByIdRef.current = openArtifactById;
 
   const focusTask = async (task: TaskView): Promise<void> => {
     setSurfaceError(undefined);
@@ -444,8 +452,8 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
                 <MarkdownContent
                   markdown={report.document.markdown}
                   demoteHeadings
-                  onOpenArtifact={openArtifactById}
-                  onOpenHttps={(url) => void openExternal(url)}
+                  onOpenArtifact={stableOpenArtifactById}
+                  onOpenHttps={stableOpenExternal}
                 />
               </>
             )}
@@ -475,8 +483,8 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
             onDecisionHandled={handleDecision}
             onOpenTask={openTask}
             onReply={reply}
-            onOpenArtifact={openArtifactById}
-            onOpenHttps={(url) => void openExternal(url)}
+            onOpenArtifact={stableOpenArtifactById}
+            onOpenHttps={stableOpenExternal}
             scrollState={conversationScrollState}
           />
         )}
