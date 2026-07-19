@@ -11,7 +11,12 @@ import type {
 } from '../../shared/contracts';
 import { statusLanguage } from '../../shared/status-language';
 import { ConnectionSetup } from '../components/ConnectionSetup';
-import { Conversation, type ComposerFeedback, type InterruptState } from '../components/Conversation';
+import {
+  Conversation,
+  type ComposerFeedback,
+  type ConversationScrollState,
+  type InterruptState,
+} from '../components/Conversation';
 import { DiagnosticsView } from '../components/DiagnosticsView';
 import { MarkdownContent } from '../components/MarkdownContent';
 import { SettingsView } from '../components/SettingsView';
@@ -56,6 +61,7 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
   const reportRequest = useRef(0);
   const taskInvokerUid = useRef<string | null>(null);
   const taskCardRefs = useRef(new Map<string, HTMLButtonElement>());
+  const conversationScrollState = useRef<ConversationScrollState>(undefined);
 
   const selectedTask = useMemo(
     () => snapshot?.fleet.tasks.find((task) => task.taskUid === selectedTaskUid),
@@ -471,6 +477,7 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
             onReply={reply}
             onOpenArtifact={openArtifactById}
             onOpenHttps={(url) => void openExternal(url)}
+            scrollState={conversationScrollState}
           />
         )}
         {surfaceError ? <div className="toast-error" role="alert"><span>{surfaceError}</span><button type="button" className="text-action" onClick={() => setSurfaceError(undefined)}>Dismiss</button></div> : null}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, type KeyboardEvent } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, type KeyboardEvent } from 'react';
 import type {
   AttentionItem,
   ConversationMessage,
@@ -13,6 +13,9 @@ import { MarkdownContent } from './MarkdownContent';
 type DecisionOutcome = 'accepted' | 'uncertain' | 'cancelled';
 export type ComposerFeedback = { tone: 'status' | 'error' | 'uncertain'; text: string };
 export type InterruptState = 'requesting' | 'requested' | 'uncertain';
+export type ConversationScrollState = { scrollTop: number; pinnedToBottom: boolean };
+
+const BOTTOM_THRESHOLD = 48;
 
 function messageStatus(message: ConversationMessage): string {
   switch (message.status) {
@@ -38,6 +41,43 @@ function sessionPresentation(state: ConversationView['sessionState']): { label: 
   return { label: 'Firstmate is ready', busy: false };
 }
 
+const MessageArticle = memo(function MessageArticle({
+  message,
+  onOpenHttps,
+  onOpenArtifact,
+}: {
+  message: ConversationMessage;
+  onOpenHttps: (url: string) => void;
+  onOpenArtifact: (artifactId: string) => void;
+}) {
+  const author = message.role === 'captain' ? 'You' : message.role === 'firstmate' ? 'Firstmate' : 'Quarterdeck';
+  const status = messageStatus(message);
+  return (
+    <article className={`message message-${message.role}`} aria-label={`${author} message, ${status}`}>
+      <div className="message-meta">
+        <strong>{author}</strong>
+        <span>{status}</span>
+        <time dateTime={message.createdAt} title={new Date(message.createdAt).toLocaleString()}>
+          {new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+        </time>
+      </div>
+      {message.text ? (
+        <div className="message-body">
+          <MarkdownContent markdown={message.text} onOpenHttps={onOpenHttps} onOpenArtifact={onOpenArtifact} />
+        </div>
+      ) : <p className="working-line">Firstmate is reviewing your request.</p>}
+      {message.status === 'streaming' ? <span className="streaming-note">Response in progress</span> : null}
+    </article>
+  );
+}, (previous, next) =>
+  previous.message.messageId === next.message.messageId &&
+  previous.message.role === next.message.role &&
+  previous.message.status === next.message.status &&
+  previous.message.text === next.message.text &&
+  previous.message.createdAt === next.message.createdAt &&
+  previous.onOpenHttps === next.onOpenHttps &&
+  previous.onOpenArtifact === next.onOpenArtifact);
+
 export function Conversation({
   bridge,
   conversation,
@@ -59,6 +99,7 @@ export function Conversation({
   onReply,
   onOpenArtifact,
   onOpenHttps,
+  scrollState,
 }: {
   bridge: QuarterdeckBridge;
   conversation: ConversationView;
@@ -80,8 +121,15 @@ export function Conversation({
   onReply: (attention: AttentionItem) => void;
   onOpenArtifact: (artifactId: string) => void;
   onOpenHttps: (url: string) => void;
+  scrollState: { current: ConversationScrollState | undefined };
 }) {
   const composer = useRef<HTMLTextAreaElement>(null);
+  const transcript = useRef<HTMLDivElement>(null);
+  const pinnedToBottom = useRef(true);
+  const openHttpsRef = useRef(onOpenHttps);
+  const openArtifactRef = useRef(onOpenArtifact);
+  const openHttps = useCallback((url: string) => openHttpsRef.current(url), []);
+  const openArtifact = useCallback((artifactId: string) => openArtifactRef.current(artifactId), []);
   const session = sessionPresentation(conversation.sessionState);
   const composerUnavailable = !connected || conversation.sessionState === 'retrying' || conversation.sessionState === 'error';
   const latestCompleteReply = [...conversation.messages].reverse().find(
@@ -95,6 +143,27 @@ export function Conversation({
   useEffect(() => {
     if (conversation.sessionState !== 'busy' && interruptState) onInterruptChange(undefined);
   }, [conversation.sessionState, interruptState, onInterruptChange]);
+
+  useLayoutEffect(() => {
+    openHttpsRef.current = onOpenHttps;
+    openArtifactRef.current = onOpenArtifact;
+  }, [onOpenArtifact, onOpenHttps]);
+
+  useLayoutEffect(() => {
+    const node = transcript.current;
+    if (!node) return;
+    const saved = scrollState.current;
+    pinnedToBottom.current = saved?.pinnedToBottom ?? true;
+    node.scrollTop = saved?.pinnedToBottom === false ? saved.scrollTop : node.scrollHeight;
+    return () => {
+      scrollState.current = { scrollTop: node.scrollTop, pinnedToBottom: pinnedToBottom.current };
+    };
+  }, [scrollState]);
+
+  useLayoutEffect(() => {
+    const node = transcript.current;
+    if (node && pinnedToBottom.current) node.scrollTop = node.scrollHeight;
+  }, [conversation.messages]);
 
   const send = async (): Promise<void> => {
     const text = draft.trim();
@@ -175,32 +244,24 @@ export function Conversation({
         {attention.filter((item) => item.status === 'open' && item.kind !== 'failure').map((item) => item.title).join('. ')}
       </div>
 
-      <div className="transcript" aria-label="Conversation transcript">
-        {conversation.messages.map((message) => {
-          const author = message.role === 'captain' ? 'You' : message.role === 'firstmate' ? 'Firstmate' : 'Quarterdeck';
-          const status = messageStatus(message);
-          return (
-            <article className={`message message-${message.role}`} key={message.messageId} aria-label={`${author} message, ${status}`}>
-              <div className="message-meta">
-                <strong>{author}</strong>
-                <span>{status}</span>
-                <time dateTime={message.createdAt} title={new Date(message.createdAt).toLocaleString()}>
-                  {new Date(message.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                </time>
-              </div>
-              {message.text ? (
-                <div className="message-body">
-                  <MarkdownContent
-                    markdown={message.text}
-                    onOpenHttps={onOpenHttps}
-                    onOpenArtifact={onOpenArtifact}
-                  />
-                </div>
-              ) : <p className="working-line">Firstmate is reviewing your request.</p>}
-              {message.status === 'streaming' ? <span className="streaming-note">Response in progress</span> : null}
-            </article>
-          );
-        })}
+      <div
+        className="transcript"
+        ref={transcript}
+        aria-label="Conversation transcript"
+        onScroll={(event) => {
+          const node = event.currentTarget;
+          pinnedToBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight <= BOTTOM_THRESHOLD;
+          scrollState.current = { scrollTop: node.scrollTop, pinnedToBottom: pinnedToBottom.current };
+        }}
+      >
+        {conversation.messages.map((message) => (
+          <MessageArticle
+            key={message.messageId}
+            message={message}
+            onOpenHttps={openHttps}
+            onOpenArtifact={openArtifact}
+          />
+        ))}
 
         {tasks.length > 0 ? (
           <section className="delegation-summary" aria-labelledby="delegation-heading">
