@@ -60,6 +60,7 @@ export class RendererFakeBridge implements QuarterdeckBridge {
       role: 'captain',
       status: 'sent',
       text: input.text,
+      attachments: input.attachments,
       createdAt: this.snapshot.generatedAt,
     });
     this.snapshot.conversation.sessionState = 'busy';

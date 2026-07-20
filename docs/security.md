@@ -1,6 +1,6 @@
 # Security And Privacy
 
-Quarterdeck is local-first, not offline inference. Firstmate state, reports, conversation text, and diagnostics remain on the local machine, but the user's configured OpenCode provider may process captain messages and tool context.
+Quarterdeck is local-first, not offline inference. Firstmate state, reports, conversation text, and diagnostics remain on the local machine, but the user's configured OpenCode provider may process captain messages and tool context. Captain messages may include user-attached images; the current OpenCode backend accepts only text, so attached images remain local in Quarterdeck's conversation record while the backend receives an appended filename list.
 
 ## Trust Boundaries
 

@@ -552,6 +552,7 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
   private manifest: PrimaryManifest | undefined;
   private client: OpenCodeProtocolClient | undefined;
   private conversation: ConversationView | undefined;
+  private readonly messageAttachments = new Map<string, NonNullable<ConversationMessage['attachments']>>();
   private ownedServer: OwnedServerProcess | undefined;
   private unrecordedOwnedServer: { server: OwnedServerProcess; manifest: PrimaryManifest } | undefined;
   private stopEvents: (() => void) | undefined;
@@ -671,10 +672,14 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
       return this.disconnectedReceipt(input.commandId);
     }
     const messageId = messageIdFor(this.manifest.sessionId, input.commandId);
+    if (input.attachments?.length) this.messageAttachments.set(messageId, structuredClone(input.attachments));
     this.ledger.records[input.commandId] = { kind: 'send', status: 'dispatching', messageId };
     await this.persistLedger();
     try {
-      await this.client.prompt(this.manifest.sessionId, messageId, input.text);
+      const attachmentNote = input.attachments?.length
+        ? `\n\n[Quarterdeck: ${input.attachments.length} attached image${input.attachments.length === 1 ? '' : 's'} not supported by current backend. Files: ${input.attachments.map((attachment) => attachment.name).join(', ')}.]`
+        : '';
+      await this.client.prompt(this.manifest.sessionId, messageId, `${input.text}${attachmentNote}`);
       this.ledger.records[input.commandId] = { kind: 'send', status: 'acknowledged', messageId };
       await this.persistLedger();
       await this.reconcile();
@@ -775,6 +780,7 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
     this.stopEventObservation();
     this.listeners.clear();
     this.connectionListeners.clear();
+    this.messageAttachments.clear();
     this.disposeInFlight = this.finishDispose();
     return this.disposeInFlight;
   }
@@ -1114,6 +1120,9 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
         }
       }
       if (ledgerChanged) await this.persistLedger();
+      for (const storedId of this.messageAttachments.keys()) {
+        if (!messageIds.has(storedId)) this.messageAttachments.delete(storedId);
+      }
       const next: ConversationView = {
         conversationId: this.manifest.sessionId,
         sessionState: this.observedSessionState ?? status,
@@ -1138,6 +1147,7 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
         role: 'captain',
         status: 'complete',
         text: this.redactor.redactText(message.text, 32_000),
+        attachments: this.messageAttachments.get(message.id),
         createdAt,
       };
     }
