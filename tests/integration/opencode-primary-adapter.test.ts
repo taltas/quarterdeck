@@ -16,7 +16,7 @@ import {
 import type { ProcessInspector, ProcessObservation } from '../../src/main/integration/primary-ownership';
 import { productionSettingsSchema } from '../../src/main/integration/settings';
 import type { ValidatedInstallation } from '../../src/main/integration/installation';
-import type { ConversationView } from '../../src/shared/contracts';
+import type { ConversationView, SendMessageInput } from '../../src/shared/contracts';
 
 const roots: string[] = [];
 
@@ -440,11 +440,21 @@ describe('OpenCodePrimarySessionAdapter', () => {
       await vi.waitFor(() => expect(conversations.at(-1)?.sessionState).toBe('busy'));
       server.emitStatus('idle');
       await vi.waitFor(() => expect(conversations.at(-1)?.sessionState).toBe('idle'));
-      const input = { commandId: 'captain-command-1', text: 'Investigate the fixture and return evidence.' };
+      const input: SendMessageInput = {
+        commandId: 'captain-command-1',
+        text: 'Investigate the fixture and return evidence.',
+        attachments: [{ kind: 'image', name: 'fixture.png', mime: 'image/png', data: 'Zml4dHVyZQ==' }],
+      };
       await expect(adapter.sendCaptainMessage(input)).resolves.toEqual({ status: 'accepted', commandId: input.commandId });
       await expect(adapter.sendCaptainMessage(input)).resolves.toEqual({ status: 'accepted', commandId: input.commandId });
       expect(server.prompts).toHaveLength(1);
       expect(server.prompts[0]?.id).toMatch(/^msg_/u);
+      expect(server.prompts[0]?.prompt).toEqual({
+        text: 'Investigate the fixture and return evidence.\n\n[Quarterdeck: 1 attached image could not be delivered by the current OpenCode prompt API. Files: fixture.png.]',
+        files: [],
+        agents: [],
+      });
+      expect(conversations.at(-1)?.messages.find((message) => message.role === 'captain')?.attachments).toEqual(input.attachments);
       expect(conversations.at(-1)?.messages.some((message) => message.text === 'Structured output 1')).toBe(true);
 
       server.destroyNextPromptAfterCommit = true;

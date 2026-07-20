@@ -58,6 +58,34 @@ describe('Quarterdeck renderer', () => {
     expect(composer).toHaveValue('');
   });
 
+  it('previews dropped and pasted images, removes them, and sends the remaining attachments', async () => {
+    const user = userEvent.setup();
+    const bridge = createRendererFakeBridge('idle');
+    render(<App bridge={bridge} />);
+    const composer = await screen.findByRole('textbox', { name: 'Message Firstmate' });
+    const form = screen.getByRole('form', { name: 'Composer' });
+    const dropped = new File(['dropped'], 'dropped.png', { type: 'image/png' });
+    const pasted = new File(['pasted'], 'pasted.jpg', { type: 'image/jpeg' });
+
+    fireEvent.drop(form, { dataTransfer: { files: [dropped] } });
+    expect(await screen.findByRole('img', { name: 'dropped.png' })).toBeInTheDocument();
+    fireEvent.paste(composer, { clipboardData: { files: [pasted] } });
+    expect(await screen.findByRole('img', { name: 'pasted.jpg' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Remove dropped.png' }));
+    expect(screen.queryByRole('img', { name: 'dropped.png' })).not.toBeInTheDocument();
+
+    await user.type(composer, 'Review this image{enter}');
+    await waitFor(() => expect(bridge.sentMessages).toHaveLength(1));
+    expect(bridge.sentMessages[0]?.attachments).toEqual([{
+      kind: 'image',
+      name: 'pasted.jpg',
+      mime: 'image/jpeg',
+      data: 'cGFzdGVk',
+    }]);
+    expect(await screen.findByRole('img', { name: 'pasted.jpg' })).toBeInTheDocument();
+    expect(screen.queryByLabelText('1 pending image')).not.toBeInTheDocument();
+  });
+
   it('keeps a draft across Crew and Settings navigation and supports keyboard destinations', async () => {
     const user = userEvent.setup();
     render(<App bridge={createRendererFakeBridge('idle')} />);

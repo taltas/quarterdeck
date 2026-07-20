@@ -184,6 +184,7 @@ export class FakeQuarterdeckService {
       role: 'captain',
       status: 'sent',
       text: input.text,
+      attachments: input.attachments,
       createdAt: now,
     });
 

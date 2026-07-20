@@ -68,12 +68,23 @@ export const connectionViewSchema = z.discriminatedUnion('state', [
 ]);
 export type ConnectionView = z.infer<typeof connectionViewSchema>;
 
+export const attachmentSchema = z
+  .object({
+    kind: z.literal('image'),
+    name: nonEmptyString.max(255),
+    mime: nonEmptyString.max(255),
+    data: z.string().min(1),
+  })
+  .strict();
+export type Attachment = z.infer<typeof attachmentSchema>;
+
 export const conversationMessageSchema = z
   .object({
     messageId: nonEmptyString,
     role: z.enum(['captain', 'firstmate', 'system']),
     status: z.enum(['sending', 'sent', 'streaming', 'complete', 'aborted', 'uncertain']),
     text: z.string(),
+    attachments: z.array(attachmentSchema).max(20).optional(),
     createdAt: isoDateString,
   })
   .strict();
@@ -321,6 +332,7 @@ export const sendMessageInputSchema = z
   .object({
     commandId: nonEmptyString,
     text: z.string().trim().min(1).max(32_000),
+    attachments: z.array(attachmentSchema).max(20).optional(),
     decisionRef: z
       .object({ taskUid: nonEmptyString, key: nonEmptyString, verb: z.enum(['needs-decision', 'blocked']) })
       .strict()

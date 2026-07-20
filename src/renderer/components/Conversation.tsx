@@ -1,5 +1,16 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, type KeyboardEvent } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from 'react';
 import type {
+  Attachment,
   AttentionItem,
   ConversationMessage,
   ConversationView,
@@ -16,6 +27,36 @@ export type InterruptState = 'requesting' | 'requested' | 'uncertain';
 export type ConversationScrollState = { scrollTop: number; pinnedToBottom: boolean };
 
 const BOTTOM_THRESHOLD = 48;
+const MAX_ATTACHMENTS = 20;
+
+function readImage(file: File): Promise<Attachment> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error ?? new Error('Image read failed'));
+    reader.onload = () => {
+      if (typeof reader.result !== 'string') {
+        reject(new Error('Image read failed'));
+        return;
+      }
+      const separator = reader.result.indexOf(',');
+      if (separator < 0) {
+        reject(new Error('Image read failed'));
+        return;
+      }
+      resolve({ kind: 'image', name: file.name || 'Pasted image', mime: file.type, data: reader.result.slice(separator + 1) });
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function attachmentsEqual(left: ConversationMessage['attachments'], right: ConversationMessage['attachments']): boolean {
+  if (left === right) return true;
+  if (!left || !right || left.length !== right.length) return false;
+  return left.every((attachment, index) => {
+    const other = right[index];
+    return other?.kind === attachment.kind && other.name === attachment.name && other.mime === attachment.mime && other.data === attachment.data;
+  });
+}
 
 function messageStatus(message: ConversationMessage): string {
   switch (message.status) {
@@ -66,6 +107,13 @@ const MessageArticle = memo(function MessageArticle({
           <MarkdownContent markdown={message.text} onOpenHttps={onOpenHttps} onOpenArtifact={onOpenArtifact} />
         </div>
       ) : <p className="working-line">Firstmate is reviewing your request.</p>}
+      {message.attachments?.length ? (
+        <div className="message-attachments" aria-label={`${message.attachments.length} attached image${message.attachments.length === 1 ? '' : 's'}`}>
+          {message.attachments.map((attachment, index) => (
+            <img key={`${attachment.name}-${index}`} src={`data:${attachment.mime};base64,${attachment.data}`} alt={attachment.name} />
+          ))}
+        </div>
+      ) : null}
       {message.status === 'streaming' ? <span className="streaming-note">Response in progress</span> : null}
     </article>
   );
@@ -74,6 +122,7 @@ const MessageArticle = memo(function MessageArticle({
   previous.message.role === next.message.role &&
   previous.message.status === next.message.status &&
   previous.message.text === next.message.text &&
+  attachmentsEqual(previous.message.attachments, next.message.attachments) &&
   previous.message.createdAt === next.message.createdAt &&
   previous.onOpenHttps === next.onOpenHttps &&
   previous.onOpenArtifact === next.onOpenArtifact);
@@ -126,12 +175,16 @@ export function Conversation({
   const composer = useRef<HTMLTextAreaElement>(null);
   const transcript = useRef<HTMLDivElement>(null);
   const pinnedToBottom = useRef(true);
+  const [pendingAttachments, setPendingAttachments] = useState<Attachment[]>([]);
+  const [attachmentReads, setAttachmentReads] = useState(0);
+  const [dropActive, setDropActive] = useState(false);
   const openHttpsRef = useRef(onOpenHttps);
   const openArtifactRef = useRef(onOpenArtifact);
   const openHttps = useCallback((url: string) => openHttpsRef.current(url), []);
   const openArtifact = useCallback((artifactId: string) => openArtifactRef.current(artifactId), []);
   const session = sessionPresentation(conversation.sessionState);
   const composerUnavailable = !connected || conversation.sessionState === 'retrying' || conversation.sessionState === 'error';
+  const readingAttachments = attachmentReads > 0;
   const latestCompleteReply = [...conversation.messages].reverse().find(
     (message) => message.role === 'firstmate' && message.status === 'complete',
   );
@@ -167,19 +220,23 @@ export function Conversation({
 
   const send = async (): Promise<void> => {
     const text = draft.trim();
-    if (!text || dispatching || composerUnavailable) return;
+    if (!text || dispatching || readingAttachments || composerUnavailable) return;
     onDispatchingChange(true);
     onFeedbackChange({ tone: 'status', text: 'Sending to Firstmate...' });
     const commandId = crypto.randomUUID();
-    const input: SendMessageInput = decisionRef ? { commandId, text, decisionRef } : { commandId, text };
+    const input: SendMessageInput = { commandId, text };
+    if (pendingAttachments.length) input.attachments = pendingAttachments;
+    if (decisionRef) input.decisionRef = decisionRef;
     try {
       const receipt = await bridge.sendCaptainMessage(input);
       if (receipt.status === 'accepted') {
         onDraftChange('');
+        setPendingAttachments([]);
         onFeedbackChange({ tone: 'status', text: 'Message sent to Firstmate.' });
         if (decisionRef) onDecisionHandled('accepted');
       } else if (receipt.status === 'outcome-unknown') {
         onDraftChange('');
+        setPendingAttachments([]);
         onFeedbackChange({
           tone: 'uncertain',
           text: `Delivery uncertain. Firstmate may have received this message. Quarterdeck will not send it again automatically. ${receipt.error.message}`,
@@ -193,6 +250,32 @@ export function Conversation({
     } finally {
       onDispatchingChange(false);
     }
+  };
+
+  const addImages = async (files: File[]): Promise<void> => {
+    const images = files.filter((file) => file.type.startsWith('image/')).slice(0, MAX_ATTACHMENTS);
+    if (!images.length) return;
+    setAttachmentReads((count) => count + 1);
+    const results = await Promise.allSettled(images.map(readImage));
+    const attachments = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
+    setPendingAttachments((current) => [...current, ...attachments].slice(0, MAX_ATTACHMENTS));
+    if (results.some((result) => result.status === 'rejected')) {
+      onFeedbackChange({ tone: 'error', text: 'Quarterdeck could not read one or more images.' });
+    }
+    setAttachmentReads((count) => count - 1);
+  };
+
+  const dropImages = (event: DragEvent<HTMLFormElement>): void => {
+    event.preventDefault();
+    setDropActive(false);
+    void addImages(Array.from(event.dataTransfer.files));
+  };
+
+  const pasteImages = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
+    const images = Array.from(event.clipboardData.files).filter((file) => file.type.startsWith('image/'));
+    if (!images.length) return;
+    event.preventDefault();
+    void addImages(images);
   };
 
   const keyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
@@ -291,7 +374,15 @@ export function Conversation({
         })}
       </div>
 
-      <form className="composer" aria-label="Composer" aria-busy={dispatching} onSubmit={(event) => { event.preventDefault(); void send(); }}>
+      <form
+        className={`composer${dropActive ? ' composer-drop-active' : ''}`}
+        aria-label="Composer"
+        aria-busy={dispatching || readingAttachments}
+        onDragOver={(event) => { event.preventDefault(); setDropActive(true); }}
+        onDragLeave={() => setDropActive(false)}
+        onDrop={dropImages}
+        onSubmit={(event) => { event.preventDefault(); void send(); }}
+      >
         {decisionRef ? (
           <div className="reply-context">
             <span><strong>Captain's input</strong>{decisionItem ? ` for ${decisionItem.title}` : ' for this task'}</span>
@@ -299,16 +390,35 @@ export function Conversation({
           </div>
         ) : null}
         <label htmlFor="captain-message">Message Firstmate</label>
+        {pendingAttachments.length ? (
+          <div className="attachment-previews" aria-label={`${pendingAttachments.length} pending image${pendingAttachments.length === 1 ? '' : 's'}`}>
+            {pendingAttachments.map((attachment, index) => (
+              <figure key={`${attachment.name}-${index}`}>
+                <img src={`data:${attachment.mime};base64,${attachment.data}`} alt={attachment.name} />
+                <figcaption title={attachment.name}>{attachment.name}</figcaption>
+                <button
+                  type="button"
+                  className="attachment-remove"
+                  aria-label={`Remove ${attachment.name}`}
+                  onClick={() => setPendingAttachments((current) => current.filter((_, candidate) => candidate !== index))}
+                >
+                  x
+                </button>
+              </figure>
+            ))}
+          </div>
+        ) : null}
         <textarea
           id="captain-message"
           ref={composer}
           rows={3}
           value={draft}
-          disabled={composerUnavailable || dispatching}
-          aria-describedby="composer-hint composer-state"
+          disabled={composerUnavailable || dispatching || readingAttachments}
+          aria-describedby="composer-hint composer-attachment-hint composer-state"
           placeholder={connected ? 'Describe the outcome you want...' : 'Reconnect to send a message'}
           onChange={(event) => onDraftChange(event.target.value)}
           onKeyDown={keyDown}
+          onPaste={pasteImages}
         />
         <div className="composer-actions">
           <span className="composer-hint" id="composer-hint">Enter to send / Shift+Enter for a new line</span>
@@ -317,9 +427,12 @@ export function Conversation({
               {interruptState === 'requesting' ? 'Requesting interrupt...' : interruptState === 'requested' ? 'Interrupt requested' : interruptState === 'uncertain' ? 'Interrupt uncertain' : 'Interrupt Firstmate'}
             </button>
           ) : null}
-          <button type="submit" disabled={composerUnavailable || dispatching || !draft.trim()}>
-            {dispatching ? 'Sending...' : 'Send'}
+          <button type="submit" disabled={composerUnavailable || dispatching || readingAttachments || !draft.trim()}>
+            {dispatching ? 'Sending...' : readingAttachments ? 'Reading images...' : 'Send'}
           </button>
+        </div>
+        <div id="composer-attachment-hint" className="attachment-hint">
+          Drop or paste up to {MAX_ATTACHMENTS} images. {pendingAttachments.length} attached.
         </div>
         <div id="composer-state" className={`composer-feedback feedback-${sendFeedback?.tone ?? 'none'}`} role={sendFeedback?.tone === 'error' ? 'alert' : 'status'}>
           {sendFeedback?.text ?? (composerUnavailable ? 'Sending is unavailable until Firstmate reconnects.' : '')}
