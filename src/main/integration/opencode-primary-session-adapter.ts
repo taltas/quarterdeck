@@ -677,7 +677,7 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
     await this.persistLedger();
     try {
       const attachmentNote = input.attachments?.length
-        ? `\n\n[Quarterdeck: ${input.attachments.length} attached image${input.attachments.length === 1 ? '' : 's'} could not be delivered by the current OpenCode prompt API. Files: ${input.attachments.map((attachment) => attachment.name).join(', ')}.]`
+        ? `\n\n[Quarterdeck: ${input.attachments.length} attached image${input.attachments.length === 1 ? '' : 's'} not supported by current backend. Files: ${input.attachments.map((attachment) => attachment.name).join(', ')}.]`
         : '';
       await this.client.prompt(this.manifest.sessionId, messageId, `${input.text}${attachmentNote}`);
       this.ledger.records[input.commandId] = { kind: 'send', status: 'acknowledged', messageId };

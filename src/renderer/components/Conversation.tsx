@@ -253,12 +253,15 @@ export function Conversation({
   };
 
   const addImages = async (files: File[]): Promise<void> => {
-    const images = files.filter((file) => file.type.startsWith('image/')).slice(0, MAX_ATTACHMENTS);
-    if (!images.length) return;
+    const imageFiles = files.filter((file) => file.type.startsWith('image/'));
+    if (!imageFiles.length) return;
+    const availableSlots = MAX_ATTACHMENTS - pendingAttachments.length;
+    const imagesToRead = imageFiles.slice(0, availableSlots);
+    if (!imagesToRead.length) return;
     setAttachmentReads((count) => count + 1);
-    const results = await Promise.allSettled(images.map(readImage));
+    const results = await Promise.allSettled(imagesToRead.map(readImage));
     const attachments = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
-    setPendingAttachments((current) => [...current, ...attachments].slice(0, MAX_ATTACHMENTS));
+    setPendingAttachments((current) => [...current, ...attachments]);
     if (results.some((result) => result.status === 'rejected')) {
       onFeedbackChange({ tone: 'error', text: 'Quarterdeck could not read one or more images.' });
     }
