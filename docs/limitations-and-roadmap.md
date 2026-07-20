@@ -5,6 +5,7 @@
 - The release target is macOS arm64 and the generated app is only ad-hoc signed. Developer ID signing, notarization, stapling, notification qualification, and clean-user Gatekeeper testing remain distribution gates.
 - Production supports one explicitly configured home and one Quarterdeck-owned OpenCode primary. In-app folder selection and explicit pairing to arbitrary existing OpenCode TUIs are not implemented.
 - An isolated real OpenCode 1.18.3 smoke proves server/session create, structured status and empty message-list reads, event reconnect, native interrupt admission, and same-server session reconnect. Provider-backed messaging and Firstmate plugin hosting were deliberately not exercised without a safe credential/hosting qualification path; protocol-faithful fake tests remain that evidence.
+- Quarterdeck supports attaching up to 20 images per message. The current OpenCode backend accepts only text prompts; attached images remain in Quarterdeck's local conversation record while the backend receives an appended filename list instead.
 - Closing a window keeps the macOS app alive; explicit Quit stops Quarterdeck but not Firstmate work. There is no launchd helper after Quit.
 - A surviving owned server/session reconnects exactly. A replacement server reuses the recorded session ID where OpenCode persistence exposes it, but an in-flight turn may not survive process failure.
 - System-wide singleton ownership cannot prevent an unrelated external harness race outside Quarterdeck's per-home lock and Firstmate's PID record.

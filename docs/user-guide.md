@@ -4,6 +4,8 @@
 
 Launch with the explicit production paths shown in the [README](../README.md#production), or use `--demo`. The conversation is the primary surface. Enter sends, Shift+Enter inserts a line, and Command+Enter also sends. A disconnected or observed-only session preserves saved content and the draft but disables sending.
 
+Drop or paste up to 20 images into the composer to attach them. Attachments appear in both the pending composer and the sent message transcript. The current OpenCode backend accepts only text prompts; attached images remain in Quarterdeck's conversation record while the backend receives an appended filename list instead.
+
 `Accepted` means OpenCode accepted a structured command, not that delegated work completed. `Delivery uncertain` is never retried automatically. Use the labeled Interrupt control only while Firstmate is busy; acceptance means an abort was requested, not that every child operation stopped instantly.
 
 ## Attention And Work

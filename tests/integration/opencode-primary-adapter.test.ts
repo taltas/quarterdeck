@@ -450,7 +450,7 @@ describe('OpenCodePrimarySessionAdapter', () => {
       expect(server.prompts).toHaveLength(1);
       expect(server.prompts[0]?.id).toMatch(/^msg_/u);
       expect(server.prompts[0]?.prompt).toEqual({
-        text: 'Investigate the fixture and return evidence.\n\n[Quarterdeck: 1 attached image could not be delivered by the current OpenCode prompt API. Files: fixture.png.]',
+        text: 'Investigate the fixture and return evidence.\n\n[Quarterdeck: 1 attached image not supported by current backend. Files: fixture.png.]',
         files: [],
         agents: [],
       });
