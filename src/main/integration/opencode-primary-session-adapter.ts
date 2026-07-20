@@ -780,6 +780,7 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
     this.stopEventObservation();
     this.listeners.clear();
     this.connectionListeners.clear();
+    this.messageAttachments.clear();
     this.disposeInFlight = this.finishDispose();
     return this.disposeInFlight;
   }
@@ -1119,6 +1120,9 @@ export class OpenCodePrimarySessionAdapter implements PrimarySessionAdapter {
         }
       }
       if (ledgerChanged) await this.persistLedger();
+      for (const storedId of this.messageAttachments.keys()) {
+        if (!messageIds.has(storedId)) this.messageAttachments.delete(storedId);
+      }
       const next: ConversationView = {
         conversationId: this.manifest.sessionId,
         sessionState: this.observedSessionState ?? status,

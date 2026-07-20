@@ -432,7 +432,7 @@ export function Conversation({
           </button>
         </div>
         <div id="composer-attachment-hint" className="attachment-hint">
-          Drop or paste up to {MAX_ATTACHMENTS} images. {pendingAttachments.length} attached.
+          Drop or paste up to {MAX_ATTACHMENTS} images.{pendingAttachments.length > 0 ? ` ${pendingAttachments.length} attached.` : ''}
         </div>
         <div id="composer-state" className={`composer-feedback feedback-${sendFeedback?.tone ?? 'none'}`} role={sendFeedback?.tone === 'error' ? 'alert' : 'status'}>
           {sendFeedback?.text ?? (composerUnavailable ? 'Sending is unavailable until Firstmate reconnects.' : '')}
