@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ArtifactDocument,
   ArtifactRef,
@@ -11,7 +11,12 @@ import type {
 } from '../../shared/contracts';
 import { statusLanguage } from '../../shared/status-language';
 import { ConnectionSetup } from '../components/ConnectionSetup';
-import { Conversation, type ComposerFeedback, type InterruptState } from '../components/Conversation';
+import {
+  Conversation,
+  type ComposerFeedback,
+  type ConversationScrollState,
+  type InterruptState,
+} from '../components/Conversation';
 import { DiagnosticsView } from '../components/DiagnosticsView';
 import { MarkdownContent } from '../components/MarkdownContent';
 import { SettingsView } from '../components/SettingsView';
@@ -56,6 +61,7 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
   const reportRequest = useRef(0);
   const taskInvokerUid = useRef<string | null>(null);
   const taskCardRefs = useRef(new Map<string, HTMLButtonElement>());
+  const conversationScrollState = useRef<ConversationScrollState>(undefined);
 
   const selectedTask = useMemo(
     () => snapshot?.fleet.tasks.find((task) => task.taskUid === selectedTaskUid),
@@ -176,6 +182,11 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
     [bridge],
   );
 
+  const openExternalRef = useRef<(url: string) => Promise<void>>(null!);
+  const openArtifactByIdRef = useRef<(artifactId: string) => void>(null!);
+  const stableOpenExternal = useCallback((url: string) => openExternalRef.current(url), []);
+  const stableOpenArtifactById = useCallback((artifactId: string) => openArtifactByIdRef.current(artifactId), []);
+
   if (!snapshot) {
     return <ConnectionSetup error={error} retrying={retrying} onRetry={() => void retrySetup()} />;
   }
@@ -275,6 +286,9 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
     if (artifact && task) openArtifact(artifact, task);
     else void openReport(artifactId);
   };
+
+  openExternalRef.current = openExternal;
+  openArtifactByIdRef.current = openArtifactById;
 
   const focusTask = async (task: TaskView): Promise<void> => {
     setSurfaceError(undefined);
@@ -438,8 +452,8 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
                 <MarkdownContent
                   markdown={report.document.markdown}
                   demoteHeadings
-                  onOpenArtifact={openArtifactById}
-                  onOpenHttps={(url) => void openExternal(url)}
+                  onOpenArtifact={stableOpenArtifactById}
+                  onOpenHttps={stableOpenExternal}
                 />
               </>
             )}
@@ -469,8 +483,9 @@ export function App({ bridge }: { bridge: QuarterdeckBridge }) {
             onDecisionHandled={handleDecision}
             onOpenTask={openTask}
             onReply={reply}
-            onOpenArtifact={openArtifactById}
-            onOpenHttps={(url) => void openExternal(url)}
+            onOpenArtifact={stableOpenArtifactById}
+            onOpenHttps={stableOpenExternal}
+            scrollState={conversationScrollState}
           />
         )}
         {surfaceError ? <div className="toast-error" role="alert"><span>{surfaceError}</span><button type="button" className="text-action" onClick={() => setSurfaceError(undefined)}>Dismiss</button></div> : null}

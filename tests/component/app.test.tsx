@@ -78,6 +78,23 @@ describe('Quarterdeck renderer', () => {
     expect(screen.getByRole('textbox', { name: 'Message Firstmate' })).toHaveValue('Keep this local draft');
   });
 
+  it('restores the transcript scroll offset after navigating away from the conversation', async () => {
+    const user = userEvent.setup();
+    render(<App bridge={createRendererFakeBridge('idle')} />);
+    const transcript = await screen.findByLabelText('Conversation transcript');
+    Object.defineProperties(transcript, {
+      scrollHeight: { configurable: true, value: 1000 },
+      clientHeight: { configurable: true, value: 200 },
+    });
+    transcript.scrollTop = 360;
+    fireEvent.scroll(transcript);
+
+    await user.click(screen.getByRole('button', { name: 'Crew' }));
+    await user.click(screen.getByRole('button', { name: 'Conversation' }));
+
+    expect(await screen.findByLabelText('Conversation transcript')).toHaveProperty('scrollTop', 360);
+  });
+
   it('keeps an in-flight send disabled and intact across navigation', async () => {
     const user = userEvent.setup();
     const bridge = createRendererFakeBridge('idle');
